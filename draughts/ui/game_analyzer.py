@@ -238,7 +238,7 @@ def analyze_game_positions(
         # Infer notation from the board diff. _infer_pdn_move_from_boards
         # returns the PDN numeric form (e.g. '22x15'); convert to
         # algebraic so both played_notation and best_notation use the
-        # same convention (CLAUDE.md requires algebraic a1..h8 across
+        # same convention (AGENTS.md requires algebraic a1..h8 across
         # UI, CLI, and logs).
         from draughts.app.controller import _infer_pdn_move_from_boards
         from draughts.game.pdn import pdn_move_to_notation

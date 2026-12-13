@@ -1,3 +1,8 @@
+---
+name: draughts-eval-change-checklist
+description: Проверка изменений весов оценки шашечного движка, калибровки аннотаций, поиска задач и силы после настройки Texel.
+---
+
 # Checklist: What to verify after changing eval weights
 
 **When to use:** After Texel tuning, manual weight adjustment, or any
@@ -68,9 +73,9 @@ grep -rn "assert.*eval\|assert.*score" tests/
 ### 9. Head-to-head verification
 **Always run after weight changes:**
 ```bash
-cp draughts/game/ai/eval.py .planning/ai_old_eval.py
+# Before edits, refresh .planning/ai_old_pkg/ as described in .planning/head2head.py
 # ... make changes ...
-PYTHONPATH=. python .planning/sprt.py --elo0 0 --elo1 10 --max 200
+PYTHONPATH=. python .planning/head2head.py --games 60 --depth 5
 ```
 
 ### 10. Perf baseline

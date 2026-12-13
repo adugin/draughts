@@ -1,3 +1,8 @@
+---
+name: draughts-safe-refactoring
+description: Пошаговый перенос модулей, разделение пакетов и выделение состояния в DRAUGHTS с проверкой импортов и поведения.
+---
+
 # Checklist: Safe Module Refactoring
 
 **When to use:** Before splitting a large file, moving modules between
@@ -15,7 +20,7 @@ regressions because we followed this sequence.
 ### Phase 0: Preparation
 - [ ] Run `pytest` — green baseline
 - [ ] Run `perf_baseline.py` — record numbers
-- [ ] Commit any uncommitted work
+- [ ] Record git status and isolate your work. Preserve unrelated edits
 - [ ] If touching `draughts/game/ai/`: refresh the OLD snapshot in
       `.planning/ai_old_pkg/` (procedure in `head2head.py` docstring) —
       baseline for head2head

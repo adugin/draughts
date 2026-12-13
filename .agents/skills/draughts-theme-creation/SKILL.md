@@ -1,3 +1,8 @@
+---
+name: draughts-theme-creation
+description: Создание и отладка TOML-тем DRAUGHTS, контраста, Qt-стилей и наследования палитры в диалогах PyQt6.
+---
+
 # Playbook: Creating and Debugging Themes
 
 **When to use:** When creating new themes, fixing visual bugs in
@@ -17,6 +22,7 @@ name = "my_theme"
 display_name = "Моя тема"
 author = "Your Name"
 version = "1.0"
+board_style = "dark_wood"
 ```
 
 ### Step 3: Design the palette
@@ -95,7 +101,7 @@ grep -rn "#[0-9a-fA-F]\{6\}" draughts/ui/ --include="*.py" \
 Should return 0 hits.
 
 If a widget needs a one-off color (e.g., puzzle correct/wrong flash):
-1. Add it to `[colors]` in BOTH theme TOML files
+1. Add it to `[colors]` in all theme TOML files
 2. Access via `get_theme_colors(theme)["my_new_color"]`
 3. Never hardcode `"#2ecc71"` — use the theme key
 
@@ -112,7 +118,7 @@ color at load time, renders to a temp file, and references via
 `image: url(path)` in QSS.
 
 To add a new icon:
-1. Add SVG template to `[icons]` in both TOML files
+1. Add SVG template to `[icons]` in all theme TOML files
 2. In `theme_engine.py`, render it alongside existing icons
 3. Reference in QSS via the icon_paths dict
 

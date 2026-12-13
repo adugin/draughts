@@ -1,3 +1,8 @@
+---
+name: draughts-lessons-learned
+description: Используй при разборе регрессий DRAUGHTS и аудите повторяющихся ошибок поиска, PDN, UI, битовых баз и тестов.
+---
+
 # Lessons Learned — Anti-patterns and Hard-Won Knowledge
 
 **When to use:** Read before starting any significant work on this
@@ -9,7 +14,12 @@ project. These are mistakes we made and want to never repeat.
 We ran 40-game head-to-head tests and got +53 Elo in one batch,
 -53 in the next. Combined 80 games: exactly 50/50. Lesson:
 - **60 games minimum** for rough signal (±100 Elo detectable)
-- **SPRT with elo0=0 elo1=10** for authoritative verdict
+- For SPRT with elo0=0 and elo1=10, verify the harness before relying
+  on the verdict. The legacy script loaded a missing single-file OLD
+  engine. Estimating variance from a single decisive game could also
+  trigger a false stop. Check both imports and one-win/one-loss cases.
+  The local fractional-score approximation counts draws as half points.
+  Report its assumptions, sample size and stopping rule.
 - **Seed bias is real** — always verify by running OLD vs OLD on the
   same seeds before claiming improvement
 
@@ -22,7 +32,7 @@ Faster search only helps with TIME-based budgets, not DEPTH-based.
 - Always specify which mode you're testing
 
 ### "Never commit an improvement without numbers"
-Added to CLAUDE.md as a binding rule. The commit message MUST contain
+Added to AGENTS.md as a binding rule. The commit message MUST contain
 the SPRT/head2head results. If you can't measure it, it's not an
 improvement — it's a hope.
 
@@ -103,7 +113,7 @@ sequential agents. But wall-clock drops from 30+30+30=90 min to
 ~35 min (longest agent). Worth it for the human waiting.
 
 ### "The QA agent pays for itself — but only with user-level testing"
-The Opus QA audit found 12 bugs including 3 CRITICAL in one 2-hour
+The QA audit found 12 bugs including 3 CRITICAL in one 2-hour
 run. BUT the user then found 6 MORE bugs that QA missed — all in
 the "non-default settings" category:
 - Playing as Black (not White) → game doesn't start

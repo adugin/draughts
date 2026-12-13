@@ -89,7 +89,7 @@ $RECYCLE.BIN/
 # ============================================================
 *.json
 !draughts/resources/*.json
-!.claude/settings.json
+!/.codex/hooks.json
 
 # Дебаг-логи и скриншоты
 debug.log
@@ -104,12 +104,9 @@ run_debug.py
 ANALYSIS.md
 
 # ============================================================
-# Claude Code — по рекомендациям Anthropic трекаются CLAUDE.md и
-# .claude/ (settings.json, agents/, playbooks/, hook-скрипты).
-# Не трекаются только персональные файлы:
-# ============================================================
-.claude/settings.local.json
-CLAUDE.local.md
+# Личные параметры и память Codex
+/.codex/local/
+/AGENTS.override.md
 
 # Временные файлы отладки
 crash.log

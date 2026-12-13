@@ -1,0 +1,3 @@
+# Project hooks are declared in hooks.json. Keep model and sandbox user-selected.
+[features]
+hooks = true

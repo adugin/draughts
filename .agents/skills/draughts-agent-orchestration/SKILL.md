@@ -1,28 +1,19 @@
-# Guide: Agent Orchestration Patterns
+---
+name: draughts-agent-orchestration
+description: Планирование совместной работы агентов DRAUGHTS при нескольких независимых задачах, разделение файлов и проверка результата.
+---
 
-**When to use:** When planning multi-agent work sessions. This guide
-captures patterns that worked well and anti-patterns that wasted tokens.
+# Coordination in DRAUGHTS
 
-## Model selection
-
-| Task type | Model | Why |
-|---|---|---|
-| Strategic decisions, architecture, root-cause analysis | **Opus** | Needs deep reasoning, trade-off evaluation |
-| Mechanical refactoring, data collection, test writing | **Sonnet** | Clear instructions, predictable output |
-| Simple lookups, formatting | **Haiku** | Not used in this project (insufficient for code) |
-
-**Rule of thumb:** if you can describe the task in 3 sentences with
-clear acceptance criteria → Sonnet. If it requires judgment calls or
-understanding WHY → Opus.
-
-**Cost reality from this project:** Opus 74% / Sonnet 25% of total
-tokens. Cache hit rate 97%. The Opus overhead was justified — every
-Opus task produced strategic value (PO decisions, QA bug finds,
-test audit insights).
+Use the project roles in `.codex/agents/` for the domains in `AGENTS.md`.
+Use the session model by default. For strategic or root-cause work, allow
+time for careful reasoning and review assumptions. Give mechanical tasks
+a short brief and concrete acceptance tests. Respect the session's concurrency
+limit and delegate only within the current request.
 
 ## Parallel vs sequential
 
-### Parallel (spawn in ONE message with multiple Agent calls)
+### Parallel
 Use when tasks touch DIFFERENT files:
 - Module moves (controller → app/) + ai.py split → no conflicts
 - PDN writer + board editor + opening book → different packages
@@ -41,7 +32,7 @@ Wave 2: Foundation refactoring — 2 parallel (different file sets)
 Wave 3: Feature implementation — 3 parallel (PDN + headless + tactics)
 Wave 4: More features — 2 parallel (AI changes + UI changes)
 Wave 5+: Continue in waves of 2-3 parallel agents
-Final: QA audit (single Opus agent, comprehensive)
+Final: QA audit (elite-qa, comprehensive)
 ```
 
 ## Prompt structure for sub-agents
@@ -81,7 +72,7 @@ You are doing X for the DRAUGHTS project.
 3. specific smoke test
 
 ## Commits
-N commits, one per task, descriptive messages.
+Leave Git operations to the main agent unless explicitly assigned.
 
 ## Budget
 N minutes.
@@ -115,12 +106,11 @@ Start by reading <file>.
 
 ## Orchestrator responsibilities
 
-The orchestrator (main chat, Opus) should:
+The orchestrator (main chat) should:
 1. **Plan waves** — which agents can run in parallel
 2. **Write precise prompts** — not delegate prompt-writing
 3. **Verify results** — run pytest yourself after agent completes
-4. **Track state** — use TodoWrite to know what's done/pending
-5. **Push commits** — batch-push after verifying, not let agents push
-   without review (though in practice we let agents push for speed)
-6. **Stay lean** — don't read agent output files (they're huge JSONL).
-   Read only the summary in the task notification.
+4. **Track state** — use the task plan to know what's done/pending
+5. **Integrate** — review each diff and keep Git operations with the main
+   agent under the repository workflow. Never let agents push independently.
+6. **Stay lean** — request summaries, reproduction steps and measured results.

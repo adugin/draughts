@@ -1,3 +1,8 @@
+---
+name: draughts-search-bug-debugging
+description: Отладка ошибочных ходов в шашках, alpha-beta, quiescence и таблицы транспозиций на воспроизводимых позициях.
+---
+
 # Playbook: Debugging Search Bugs in Minimax Engines
 
 **When to use:** AI makes obviously wrong moves, eval seems incorrect,

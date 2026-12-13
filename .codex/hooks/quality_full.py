@@ -10,7 +10,7 @@ Runs the slower / noisier tools that are unsuitable for pre-commit:
 These are REPORTED, not blocking. Use before merges / releases.
 
 Run:
-  python .claude/quality_full.py
+  python .codex/hooks/quality_full.py
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parents[2]
 
 
 def section(title: str) -> None:
@@ -29,7 +29,7 @@ def section(title: str) -> None:
 def run(cmd: list[str]) -> int:
     print(f"$ {' '.join(cmd)}")
     try:
-        proc = subprocess.run(cmd, cwd=REPO, check=False)
+        proc = subprocess.run([sys.executable, "-m", *cmd], cwd=REPO, check=False)  # noqa: S603 - fixed interpreter and approved modules, no shell
         return proc.returncode
     except FileNotFoundError:
         print(f"  (tool not installed: {cmd[0]})")
@@ -49,12 +49,16 @@ def main() -> int:
 
     section("vulture (dead code, min confidence 80)")
     # Whitelist Qt-slot-like names to reduce noise.
-    run([
-        "vulture",
-        "draughts/",
-        "--min-confidence", "80",
-        "--ignore-names", "_on_*,paintEvent,closeEvent,keyPressEvent,mousePressEvent,mouseReleaseEvent,mouseMoveEvent,resizeEvent,showEvent,hideEvent",
-    ])
+    run(
+        [
+            "vulture",
+            "draughts/",
+            "--min-confidence",
+            "80",
+            "--ignore-names",
+            "_on_*,paintEvent,closeEvent,keyPressEvent,mousePressEvent,mouseReleaseEvent,mouseMoveEvent,resizeEvent,showEvent,hideEvent",
+        ]
+    )
 
     section("radon cc (cyclomatic complexity, rank D+)")
     run(["radon", "cc", "draughts/", "-nd", "-s"])
@@ -63,7 +67,7 @@ def main() -> int:
     run(["radon", "mi", "draughts/", "-nb", "-s"])
 
     section("pytest")
-    run(["python", "-m", "pytest", "tests/", "-q"])
+    run(["pytest", "tests/", "-q"])
 
     print("\nAdvisory audit complete. Address HIGH-severity findings before release.")
     return 0
