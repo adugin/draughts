@@ -7,8 +7,16 @@ This implementation uses JSON for better structure and extensibility.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import TextIO, cast
+
+from draughts.config import CHAR_TO_INT, Color, migrate_difficulty
+
+_SAVE_FORMAT = 2  # six difficulty levels, explicit starting side and search depth
 
 
 @dataclass
@@ -23,28 +31,52 @@ class GameSave:
     invert_color: bool = False  # True = player was playing as black
     positions: list[str] = field(default_factory=list)  # history of 32-char board states
     replay_positions: list[str] = field(default_factory=list)  # same positions for playback
+    start_color: Color = Color.WHITE
+    search_depth: int = 0
+    format_version: int = _SAVE_FORMAT
 
     def __post_init__(self) -> None:
-        if not 1 <= self.difficulty <= 6:
-            raise ValueError(f"difficulty must be 1-6, got {self.difficulty}")
-        if not 1 <= self.speed <= 3:
-            raise ValueError(f"speed must be 1-3, got {self.speed}")
-        if not 0.0 <= self.pause <= 5.0:
+        if type(self.format_version) is not int or self.format_version != _SAVE_FORMAT:
+            raise ValueError(f"Unsupported format_version: {self.format_version!r}")
+        self.start_color = Color(self.start_color)
+        for name, value, low, high in (
+            ("difficulty", self.difficulty, 1, 6),
+            ("speed", self.speed, 1, 3),
+            ("search_depth", self.search_depth, 0, 16),
+        ):
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError(f"{name} must be {low}-{high}, got {value!r}")
+        for name in ("remind", "sound_effect", "invert_color"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a boolean")
+        if type(self.pause) not in (int, float) or not 0.0 <= self.pause <= 5.0:
             raise ValueError(f"pause must be 0.0-5.0, got {self.pause}")
-        for i, pos in enumerate(self.positions):
-            if len(pos) != 32:
-                raise ValueError(f"positions[{i}] must be 32 chars, got {len(pos)}")
-        for i, pos in enumerate(self.replay_positions):
-            if len(pos) != 32:
-                raise ValueError(f"replay_positions[{i}] must be 32 chars, got {len(pos)}")
+        for name, positions in (("positions", self.positions), ("replay_positions", self.replay_positions)):
+            if not isinstance(positions, list):
+                raise ValueError(f"{name} must be a list")
+            for i, pos in enumerate(positions):
+                if not isinstance(pos, str) or len(pos) != 32 or any(c not in CHAR_TO_INT for c in pos):
+                    raise ValueError(f"{name}[{i}] must contain 32 valid board characters")
+
+
+@contextmanager
+def atomic_text_writer(filepath: Path) -> Iterator[TextIO]:
+    """Replace only after a successful write and close on the same filesystem."""
+    filepath.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=filepath.parent, delete_on_close=False) as temp:
+        yield cast(TextIO, temp)
+        temp.close()  # Windows requires a closed handle for replacement.
+        Path(temp.name).replace(filepath)
+
+
+def _write_json(filepath: Path, data: dict[str, object]) -> None:
+    with atomic_text_writer(filepath) as stream:
+        json.dump(data, stream, indent=2, ensure_ascii=False)
 
 
 def save_game(filepath: str | Path, game_save: GameSave) -> None:
     """Save game state to a JSON file."""
-    filepath = Path(filepath)
-    filepath.parent.mkdir(parents=True, exist_ok=True)
-    data = asdict(game_save)
-    filepath.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    _write_json(Path(filepath), asdict(game_save))
 
 
 def load_game(filepath: str | Path) -> GameSave:
@@ -57,12 +89,20 @@ def load_game(filepath: str | Path) -> GameSave:
     """
     filepath = Path(filepath)
     data = json.loads(filepath.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or "positions" not in data:
+        raise ValueError("Expected a saved game with positions")
     # Backward compatibility: old saves used "movie" key
     if "movie" in data and "replay_positions" not in data:
         data["replay_positions"] = data.pop("movie")
-    # Old saves don't have invert_color — default to False
-    data.setdefault("invert_color", False)
-    return GameSave(**data)
+    try:
+        game = GameSave(**data)
+    except TypeError as exc:
+        raise ValueError(f"Invalid game save: {exc}") from exc
+    if "format_version" not in data:
+        # Older files have no scale marker. Keep their historical mapping
+        # but never remap a game already written with the six-level scale.
+        game.difficulty = migrate_difficulty(game.difficulty)
+    return game
 
 
 def autosave(filepath: str | Path, game_save: GameSave) -> None:
@@ -76,13 +116,7 @@ def save_history(filepath: str | Path, last_filename: str, pause: float) -> None
     Stores the last opened save filename and the pause setting
     so the game can resume where the player left off.
     """
-    filepath = Path(filepath)
-    filepath.parent.mkdir(parents=True, exist_ok=True)
-    data = {
-        "last_filename": last_filename,
-        "pause": pause,
-    }
-    filepath.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    _write_json(Path(filepath), {"last_filename": last_filename, "pause": pause})
 
 
 def load_history(filepath: str | Path) -> tuple[str, float]:

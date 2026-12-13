@@ -98,3 +98,28 @@ def test_browser_handles_empty_file(tmp_path: Path):
     dlg = PDNBrowserDialog()
     dlg.load_path(empty)
     assert dlg._table.rowCount() == 0
+
+
+def test_filter_and_reload_cannot_load_hidden_game(tmp_path):
+    from draughts.ui.pdn_browser import PDNBrowserDialog
+
+    dlg = PDNBrowserDialog()
+    received = []
+    dlg.game_selected.connect(received.append)
+    dlg.load_path(_make_pdn(tmp_path, 3))
+    dlg._table.selectRow(0)
+    other = dlg._table.item(1, 0).text()
+    dlg._filter.setText(other)
+    dlg._btn_load.click()
+    assert [g.white for g in received] == [other]
+
+    dlg._filter.setText("missing")
+    dlg.load_path(_make_pdn(tmp_path, 1))
+    assert not dlg._btn_load.isEnabled()
+    dlg._on_load_selected()  # Return bypasses button enablement
+    assert len(received) == 1
+    dlg._filter.clear()
+    assert dlg._btn_load.isEnabled()
+    dlg._table.clearSelection()
+    dlg._on_load_selected()
+    assert len(received) == 1

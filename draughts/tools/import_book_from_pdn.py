@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from draughts.config import Color
@@ -28,24 +29,11 @@ from draughts.game.ai.book import OpeningBook
 from draughts.game.ai.search import AIMove
 from draughts.game.ai.tt import _zobrist_hash
 from draughts.game.board import Board
-from draughts.game.pdn import PDNGame, load_pdn_file, square_to_xy
+from draughts.game.pdn import PDNGame, load_pdn_file
+from draughts.game.replay import apply_pdn_move
+from draughts.game.replay import parse_pdn_move as _parse_pdn_move  # noqa: F401 - compatibility
 
 logger = logging.getLogger("draughts.import_book")
-
-
-def _parse_pdn_move(move_str: str) -> tuple[str, list[tuple[int, int]]]:
-    """Translate a PDN numeric move string into (kind, path).
-
-    Accepts '22-17', '9x18', '9x18x27', etc.
-    """
-    if "x" in move_str:
-        parts = [int(p) for p in move_str.split("x")]
-        path = [square_to_xy(p) for p in parts]
-        return "capture", path
-    parts_simple = [int(p) for p in move_str.split("-")]
-    if len(parts_simple) != 2:
-        raise ValueError(f"Unrecognized move: {move_str!r}")
-    return "move", [square_to_xy(parts_simple[0]), square_to_xy(parts_simple[1])]
 
 
 def import_games(
@@ -71,33 +59,24 @@ def import_games(
 
     for g in games:
         board, color = _start_state_from_headers(g.headers, parse_fen)
-        # enumerate index == count of successfully applied moves, because
-        # every failure path below breaks out of the loop immediately.
-        for applied, move_str in enumerate(g.moves):
-            if applied >= plies:
-                break
-            try:
-                kind, path = _parse_pdn_move(move_str)
-            except ValueError:
-                logger.warning("Unparseable move %r in game %r", move_str, g.headers.get("Event"))
-                break
+        for move_str in g.moves[: max(0, plies)]:
+            # The key belongs to the pre-move position. Commit the path only
+            # after validating it and resolving any omitted capture landings.
             zhash = _zobrist_hash(board.grid, color)
-            book.add(zhash, AIMove(kind=kind, path=path), weight=1)
             try:
-                if kind == "capture":
-                    board.execute_capture_path(path)
-                else:
-                    (x1, y1), (x2, y2) = path
-                    board.execute_move(x1, y1, x2, y2)
-            except Exception:
-                logger.warning("Could not apply %r to board — stopping game import", move_str)
+                path = apply_pdn_move(board, move_str, color)
+            except ValueError:
+                logger.warning("Invalid move %r in game %r", move_str, g.headers.get("Event"))
                 break
+            kind = "capture" if "x" in move_str or ":" in move_str else "move"
+            book.add(zhash, AIMove(kind=kind, path=path), weight=1)
             color = color.opponent
-            applied += 1
     return book
 
 
-def _start_state_from_headers(headers: dict[str, str], parse_fen) -> tuple[Board, Color]:
+def _start_state_from_headers(
+    headers: dict[str, str], parse_fen: Callable[[str], tuple[Board, Color]]
+) -> tuple[Board, Color]:
     """Return (start_board, start_color) honouring SetUp/FEN tags."""
     if headers.get("SetUp") == "1":
         fen = headers.get("FEN", "").strip()

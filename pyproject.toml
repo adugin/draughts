@@ -64,6 +64,7 @@ module = [
     "draughts.game.headless",
     "draughts.game.fen",
     "draughts.game.pdn",
+    "draughts.game.replay",
     "draughts.game.save",
     "draughts.game.puzzles",
     "draughts.game.puzzle_miner",

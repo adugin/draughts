@@ -23,6 +23,7 @@ from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from draughts.config import Color
 from draughts.game.gametree import NAG_MAP, NAG_REVERSE, GameNode, GameTree
 
 if TYPE_CHECKING:
@@ -365,7 +366,10 @@ def write_pdn(games: list[PDNGame], path: str | Path | None = None) -> str:
     parts = [pdngame_to_string(g) for g in games]
     text = "\n".join(parts)
     if path:
-        Path(path).write_text(text, encoding="utf-8")
+        from draughts.game.save import atomic_text_writer
+
+        with atomic_text_writer(Path(path)) as stream:
+            stream.write(text)
     return text
 
 
@@ -379,7 +383,6 @@ def write_pdn_file(games: list[PDNGame], path: str | Path) -> None:
 # ---------------------------------------------------------------------------
 
 _HEADER_RE = re.compile(r'\[(\w+)\s+"([^"]*)"\]')
-_MOVE_NUM_RE = re.compile(r"\d+\.\s*")
 
 
 def parse_pdn(text: str) -> list[PDNGame]:
@@ -434,7 +437,7 @@ def parse_pdn(text: str) -> list[PDNGame]:
 # --- RAV-aware tokenizer / parser (M5) -----------------------------------
 
 _MOVE_RE = re.compile(r"^(?:\d+[x\-](?:\d+[x\-])*\d+|[a-h][1-8](?::[a-h][1-8])+|[a-h][1-8]-[a-h][1-8])$")
-_MOVENUM_RE = re.compile(r"^\d+\.+$")
+_MOVENUM_RE = re.compile(r"\d+\.+")
 
 
 def _tokenize_pdn_movetext(text: str) -> list[tuple[str, str]]:
@@ -481,18 +484,23 @@ def _tokenize_pdn_movetext(text: str) -> list[tuple[str, str]]:
             tokens.append(("nag", text[i:j]))
             i = j
             continue
+        # A move number need not be separated from its move by whitespace.
+        if number := _MOVENUM_RE.match(text, i):
+            tokens.append(("movenum", number.group()))
+            i = number.end()
+            continue
         # Regular word — up to next whitespace/paren/brace/NAG-char.
         # NAG glyphs (!?$) stop a word, so '22-17!' splits into '22-17' + '!'.
         j = i
-        while j < n and text[j] not in " \t\n\r()[]{}!?$":
+        while j < n and not text[j].isspace() and text[j] not in "()[]{}!?$":
             j += 1
+        if j == i:
+            # Stray delimiters, e.g. ']' or '}', must still advance the cursor.
+            i += 1
+            continue
         word = text[i:j]
         i = j
-        if not word:
-            continue
-        if _MOVENUM_RE.match(word):
-            tokens.append(("movenum", word))
-        elif word in _RESULT_TOKENS:
+        if word in _RESULT_TOKENS:
             tokens.append(("result", word))
         elif _MOVE_RE.match(word):
             tokens.append(("move", word))
@@ -506,6 +514,7 @@ def _parse_tokens_into_tree(
     attach_to: GameNode,
     *,
     in_variation: bool = False,
+    headers: dict[str, str] | None = None,
 ) -> int:
     """Recursive descent: consume tokens starting at idx, extending the tree.
 
@@ -553,7 +562,10 @@ def _parse_tokens_into_tree(
                 last_node.comment = f"{last_node.comment} {stripped}".strip() if last_node.comment else stripped
             idx += 1
             continue
-        # movenum / result / anything else — advance silently
+        # Only the outer call receives headers. A variation's result
+        # must never terminate play on the main line.
+        if kind == "result" and headers is not None:
+            headers.setdefault("Result", val)
         idx += 1
     return idx
 
@@ -577,9 +589,9 @@ def _build_game(headers: dict[str, str], move_text: str) -> PDNGame:
     """Build a PDNGame from headers and raw move text, with RAV support."""
     tokens = _tokenize_pdn_movetext(move_text)
     tree = GameTree()
-    _parse_tokens_into_tree(tokens, 0, tree.root)
-    moves = tree.main_line
-    return PDNGame(headers=dict(headers), moves=moves, tree=tree)
+    tags = dict(headers)
+    _parse_tokens_into_tree(tokens, 0, tree.root, headers=tags)
+    return PDNGame(headers=tags, moves=tree.main_line, tree=tree)
 
 
 def load_pdn_file(path: str | Path) -> list[PDNGame]:
@@ -589,70 +601,63 @@ def load_pdn_file(path: str | Path) -> list[PDNGame]:
 
 
 # ---------------------------------------------------------------------------
-# Legacy JSON → PDN converter (D2 migration helper)
+# History export shared by the controller and legacy JSON migration
 # ---------------------------------------------------------------------------
 
 
-def json_to_pdn(json_path: str | Path, pdn_path: str | Path) -> None:
-    """Convert a JSON save file to PDN format.
+def game_from_positions(positions: list[str], start_color: Color, tree: GameTree | None = None) -> PDNGame:
+    """Build a PDN game from complete board history and an optional imported tree.
 
-    Loads a JSON game save, reconstructs board positions, infers moves
-    between consecutive positions, and writes a PDN file.
-
-    This is the one-time migration function referenced in D2.
-    The resulting PDN uses numeric square notation (1-32).
+    A tree matching the history retains the actual intermediate landings.
+    Two snapshots alone may admit more than one capture path.
     """
     from draughts.game.board import Board
+    from draughts.game.fen import board_to_fen
+
+    headers = {
+        "Event": "?",
+        "Site": "?",
+        "Date": _today_date_str(),
+        "Round": "?",
+        "White": "?",
+        "Black": "?",
+        "Result": _infer_result_from_position(positions[-1]) if positions else "*",
+        "GameType": RUSSIAN_DRAUGHTS_GAMETYPE,
+    }
+    before = Board()
+    custom_start = bool(positions) and positions[0] != before.to_position_string()
+    if custom_start:
+        before.load_from_position_string(positions[0])
+    if start_color == Color.BLACK or custom_start:
+        headers["SetUp"] = "1"
+        headers["FEN"] = board_to_fen(before, start_color)
+
+    if tree is not None:
+        main_line = tree.main_line
+        if len(main_line) == len(positions) - 1:
+            return PDNGame(headers=headers, moves=main_line, tree=tree)
+
+    moves: list[str] = []
+    for ply, position in enumerate(positions[1:], start=1):
+        if position == positions[ply - 1]:
+            # Some legacy saves contain duplicate snapshots between moves.
+            continue
+        after = Board(empty=True)
+        after.load_from_position_string(position)
+        move = _infer_pdn_move(before, after)
+        if move is None:
+            raise ValueError(f"Cannot reconstruct PDN move at ply {ply}")
+        moves.append(move)
+        before = after
+    return PDNGame(headers=headers, moves=moves)
+
+
+def json_to_pdn(json_path: str | Path, pdn_path: str | Path) -> None:
+    """Convert a JSON game save to PDN, including non-standard starting positions."""
     from draughts.game.save import load_game
 
     gs = load_game(json_path)
-    positions = gs.positions
-    if len(positions) < 2:
-        # Write a minimal PDN with no moves
-        game = PDNGame(
-            headers={
-                "Event": "?",
-                "Site": "?",
-                "Date": _today_date_str(),
-                "Round": "?",
-                "White": "?",
-                "Black": "?",
-                "Result": "*",
-                "GameType": RUSSIAN_DRAUGHTS_GAMETYPE,
-            },
-            moves=[],
-        )
-        write_pdn([game], pdn_path)
-        return
-
-    # Reconstruct moves from consecutive board states
-    moves: list[str] = []
-    for i in range(len(positions) - 1):
-        board_before = Board()
-        board_before.load_from_position_string(positions[i])
-        board_after = Board()
-        board_after.load_from_position_string(positions[i + 1])
-        move = _infer_pdn_move(board_before, board_after)
-        if move:
-            moves.append(move)
-
-    # Determine result from final position
-    result = _infer_result_from_position(positions[-1])
-
-    game = PDNGame(
-        headers={
-            "Event": "?",
-            "Site": "?",
-            "Date": _today_date_str(),
-            "Round": "?",
-            "White": "?",
-            "Black": "?",
-            "Result": result,
-            "GameType": RUSSIAN_DRAUGHTS_GAMETYPE,
-        },
-        moves=moves,
-    )
-    write_pdn([game], pdn_path)
+    write_pdn([game_from_positions(gs.positions, gs.start_color)], pdn_path)
 
 
 def _today_date_str() -> str:
@@ -662,96 +667,36 @@ def _today_date_str() -> str:
 
 
 def _infer_pdn_move(before: Board, after: Board) -> str | None:
-    """Infer a PDN numeric move token between two board states.
-
-    Returns a string like '22-17', '9x18', or the full multi-jump chain
-    '9x18x27' when the move is a multi-jump capture. Returns ``None`` if
-    the transition cannot be explained by a single legal ply.
-
-    This is the migration-path inferrer used by :func:`json_to_pdn`.
-    Previous implementation diffed the two grids and classified every
-    vanished piece as a source — for a single capture (1 source + 1
-    captured) the diff has 3 changed cells and two "sources", so the
-    function returned ``None`` and the capture was silently dropped
-    from the converted PDN (same bug as PDN-WRITER-1 in controller.py).
-    Multi-jumps were likewise lost. Every subsequent ply then shifted
-    by one, corrupting the colour alternation in the resulting file.
-
-    The correct approach — shared with
-    :func:`draughts.app.controller._infer_pdn_move_from_boards` — is to:
-
-    1. Identify the destination by the unique square that went from empty
-       (or in-place promoted) to non-empty. This unambiguously tells us
-       the moving side's colour.
-    2. Partition vanished pieces into own-colour (source) and
-       opposite-colour (captured).
-    3. For simple moves emit ``src-dst``; for captures enumerate all
-       legal capture paths from *before* that end at the destination
-       and match the full resulting grid, producing the intermediate
-       landing chain.
-    """
+    """Recover a move from snapshots, including captures returning to their source."""
     import numpy as np
 
-    from draughts.config import Color
-    from draughts.game.ai import _generate_all_moves
-    from draughts.game.ai.moves import _apply_move
-
-    diff = before.grid != after.grid
-    if not np.any(diff):
+    changed = before.grid != after.grid
+    if not changed.any():
         return None
 
-    changed = list(zip(*np.where(diff), strict=False))
-
-    sources: list[tuple[int, int]] = []
-    dests: list[tuple[int, int]] = []
-    for y, x in changed:
-        bp = int(before.grid[y, x])
-        ap = int(after.grid[y, x])
-        if bp != 0 and ap == 0:
-            sources.append((int(x), int(y)))
-        elif bp == 0 and ap != 0:
-            dests.append((int(x), int(y)))
-        elif bp != 0 and ap != 0 and abs(bp) != abs(ap):
-            dests.append((int(x), int(y)))  # in-place promotion
-
-    if len(dests) != 1:
-        return None
-    tx, ty = dests[0]
-    dest_piece = int(after.grid[ty, tx])
-    color = Color.WHITE if dest_piece < 0 else Color.BLACK
-
-    own: list[tuple[int, int]] = []
-    captures: list[tuple[int, int]] = []
-    for sx, sy in sources:
-        bp = int(before.grid[sy, sx])
-        if (bp < 0) == (dest_piece < 0):
-            own.append((sx, sy))
-        else:
-            captures.append((sx, sy))
-
-    if not captures and len(own) == 1 and len(sources) == 1:
-        try:
-            return f"{xy_to_square(*own[0])}-{xy_to_square(tx, ty)}"
-        except ValueError:
-            return None
-
-    # Capture — possibly multi-jump. Try the deduced side first, then the
-    # opposite as a defensive fallback for legacy states with inconsistent
-    # side-to-move.
-    for c in (color, color.opponent):
-        for kind, path in _generate_all_moves(before, c):
-            if kind != "capture":
-                continue
-            if path[-1] != (tx, ty):
-                continue
-            child = _apply_move(before, kind, path)
+    # A quiet move changes just two squares and leaves the piece count
+    # unchanged. Preserve legacy snapshots regardless of whose turn it was.
+    if np.count_nonzero(changed) == 2:
+        sources = np.argwhere(changed & (after.grid == 0))
+        destinations = np.argwhere(changed & (before.grid == 0))
+        if len(sources) == len(destinations) == 1:
+            sy, sx = map(int, sources[0])
+            ty, tx = map(int, destinations[0])
+            child = before.copy()
+            child.execute_move(sx, sy, tx, ty)
             if np.array_equal(child.grid, after.grid):
-                try:
-                    squares = [xy_to_square(x, y) for x, y in path]
-                    return "x".join(str(sq) for sq in squares)
-                except ValueError:
-                    return None
+                return f"{xy_to_square(sx, sy)}-{xy_to_square(tx, ty)}"
 
+    # In a closed capture only the victims may change. Replaying complete
+    # legal paths also handles a man promoted en route back to its square.
+    for x, y in _XY_TO_SQUARE:
+        if not before.piece_at(x, y):
+            continue
+        for path in before.get_captures(x, y):
+            child = before.copy()
+            child.execute_capture_path(path)
+            if np.array_equal(child.grid, after.grid):
+                return "x".join(str(xy_to_square(*square)) for square in path)
     return None
 
 

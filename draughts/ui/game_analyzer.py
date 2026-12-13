@@ -235,15 +235,14 @@ def analyze_game_positions(
         board_after_obj = Board()
         board_after_obj.load_from_position_string(pos_after)
 
-        # Infer notation from the board diff. _infer_pdn_move_from_boards
+        # Infer notation from the board diff. _infer_pdn_move
         # returns the PDN numeric form (e.g. '22x15'); convert to
         # algebraic so both played_notation and best_notation use the
         # same convention (AGENTS.md requires algebraic a1..h8 across
         # UI, CLI, and logs).
-        from draughts.app.controller import _infer_pdn_move_from_boards
-        from draughts.game.pdn import pdn_move_to_notation
+        from draughts.game.pdn import _infer_pdn_move, pdn_move_to_notation
 
-        played_pdn = _infer_pdn_move_from_boards(board_before, board_after_obj)
+        played_pdn = _infer_pdn_move(board_before, board_after_obj)
         if played_pdn:
             try:
                 played_notation = pdn_move_to_notation(played_pdn)

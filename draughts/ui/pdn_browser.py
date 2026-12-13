@@ -79,7 +79,9 @@ class PDNBrowserDialog(QDialog):
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._table.setSortingEnabled(True)
-        self._table.horizontalHeader().setStretchLastSection(False)
+        header = self._table.horizontalHeader()
+        assert header is not None
+        header.setStretchLastSection(False)
         for i, mode in enumerate(
             [
                 QHeaderView.ResizeMode.ResizeToContents,
@@ -91,7 +93,7 @@ class PDNBrowserDialog(QDialog):
                 QHeaderView.ResizeMode.ResizeToContents,
             ]
         ):
-            self._table.horizontalHeader().setSectionResizeMode(i, mode)
+            header.setSectionResizeMode(i, mode)
         self._table.doubleClicked.connect(self._on_row_double_clicked)
         root.addWidget(self._table, stretch=1)
 
@@ -166,8 +168,7 @@ class PDNBrowserDialog(QDialog):
 
         self._table.setSortingEnabled(True)
         self._status.setText(f"Загружено партий: {len(games)}")
-        if self._games and not self._table.currentItem():
-            self._table.selectRow(0)
+        self._apply_filter(self._filter.text())
 
     def _apply_filter(self, text: str) -> None:
         needle = text.strip().lower()
@@ -183,21 +184,30 @@ class PDNBrowserDialog(QDialog):
                     break
             self._table.setRowHidden(row, not visible)
 
+        if self._selected_game() is None:
+            self._table.clearSelection()
+            for row in range(self._table.rowCount()):
+                if not self._table.isRowHidden(row):
+                    self._table.selectRow(row)
+                    break
+        self._on_selection_changed()
+
     # ------------------------------------------------------------------
     # Selection
     # ------------------------------------------------------------------
 
+    def _selected_game(self) -> PDNGame | None:
+        items = self._table.selectedItems()
+        if not items or self._table.isRowHidden(items[0].row()):
+            return None
+        game = items[0].data(Qt.ItemDataRole.UserRole)
+        return game if isinstance(game, PDNGame) else None
+
     def _on_selection_changed(self) -> None:
-        self._btn_load.setEnabled(bool(self._table.selectedItems()))
+        self._btn_load.setEnabled(self._selected_game() is not None)
 
     def _on_load_selected(self) -> None:
-        sel = self._table.currentRow()
-        if sel < 0:
-            return
-        item = self._table.item(sel, 0)
-        if item is None:
-            return
-        game = item.data(Qt.ItemDataRole.UserRole)
+        game = self._selected_game()
         if game is None:
             return
         self.game_selected.emit(game)

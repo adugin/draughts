@@ -378,15 +378,13 @@ class MainWindow(QMainWindow):
         filepath = show_load_dialog(self)
         if filepath:
             try:
-                if filepath.lower().endswith(".pdn"):
-                    self._controller.load_game_from_pdn(filepath)
-                else:
-                    self._controller.load_saved_game(filepath)
+                self._controller.open_game(filepath)
                 # Sync board orientation with the loaded invert_color flag —
                 # load_saved_game mutates settings but doesn't signal the UI.
                 self.board_widget.inverted = self._controller.settings.invert_color
-            except Exception:
+            except Exception as exc:
                 logger.exception("Failed to load game from %s", filepath)
+                QMessageBox.warning(self, "Ошибка загрузки", str(exc))
 
     def _on_save(self):
         from draughts.ui.dialogs import show_save_dialog
@@ -398,8 +396,9 @@ class MainWindow(QMainWindow):
                     self._controller.save_game_as_pdn(filepath)
                 else:
                     self._controller.save_current_game(filepath)
-            except Exception:
+            except Exception as exc:
                 logger.exception("Failed to save game to %s", filepath)
+                QMessageBox.warning(self, "Ошибка сохранения", str(exc))
 
     def _on_info(self):
         from draughts.ui.dialogs import InfoDialog
@@ -579,7 +578,8 @@ class MainWindow(QMainWindow):
 
     def _on_tree_node_clicked(self, ply: int) -> None:
         """User clicked a main-line node — jump the board to that ply."""
-        self._controller.jump_to_ply(ply)
+        if not self.board_widget.editor_mode:
+            self._controller.jump_to_ply(ply)
 
     def _on_analyze_game(self) -> None:
         """Run full-game analysis and show annotations + summary."""
@@ -642,43 +642,10 @@ class MainWindow(QMainWindow):
 
     def _on_pdn_db_game_selected(self, game) -> None:
         """Load a game from the PDN DB browser into the controller."""
-        from draughts.app.controller import _apply_pdn_move
-        from draughts.config import Color
-        from draughts.game.board import Board
-        from draughts.game.fen import parse_fen
-
-        fen_str = game.headers.get("FEN")
-        setup = game.headers.get("SetUp", "0")
-        if setup == "1" and fen_str:
-            start_board, start_color = parse_fen(fen_str)
-        else:
-            start_board, start_color = Board(), Color.WHITE
-
-        positions: list[str] = [start_board.to_position_string()]
-        board = start_board.copy()
-        for mv in game.moves:
-            try:
-                _apply_pdn_move(board, mv)
-                positions.append(board.to_position_string())
-            except Exception:
-                logger.warning("Could not replay PDN move %r from DB browser", mv)
-                break
-
-        c = self._controller
-        c._positions = positions
-        c._replay_history = list(positions)
-        c._ply_count = len(positions) - 1
-        c._game_tree = game.tree
-        c._position_counts = {}
-        for pos in positions:
-            c._position_counts[pos] = c._position_counts.get(pos, 0) + 1
-        c.board.load_from_position_string(positions[-1])
-        c._current_turn = start_color if c._ply_count % 2 == 0 else start_color.opponent
-        c._selected = None
-        c._capture_path = []
-        c._game_started = c._ply_count > 0
-        c.board_changed.emit()
-        c.turn_changed.emit(c._current_turn)
+        try:
+            self._controller.load_pdn_game(game, start_ai=False)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Ошибка загрузки", str(exc))
 
     # --- Board editor ---
 
@@ -687,37 +654,20 @@ class MainWindow(QMainWindow):
         if self.board_widget.editor_mode:
             return  # already in editor mode
 
-        # Snapshot the current game state for Cancel
-        self._editor_saved_positions = list(self._controller._positions)
-        self._editor_saved_replay = list(self._controller._replay_history)
-        self._editor_saved_ply = self._controller._ply_count
-        self._editor_saved_turn = self._controller._current_turn
-        self._editor_saved_player_color = self._controller._player_color
-        self._editor_saved_board = self._controller.board.copy()
-        self._editor_saved_position_counts = dict(self._controller._position_counts)
-
-        # Invalidate any running AI (BUG-3): do NOT block main thread with
-        # quit()+wait() — AI.find_move() is a tight Python loop that doesn't
-        # check Qt's quit flag, so wait() would freeze the UI for seconds.
-        # Instead bump the generation token (same mechanism as flip_sides);
-        # the stale worker's result is dropped when it finishes, and the
-        # thread self-cleans via the finished-handler's stale path.
-        if self._controller._ai_thread is not None:
-            self._controller._ai_generation += 1
-            if self._controller._ai_worker is not None:
-                self._controller._pending_ai.append((self._controller._ai_thread, self._controller._ai_worker))
-            self._controller._ai_thread = None
-            self._controller._ai_worker = None
-            self._controller.ai_thinking.emit(False)
+        # Edits are made on a separate board. The controller keeps the
+        # authoritative history, variation tree, draw counters and turn.
+        self._editor_interrupted_ai = self._controller.is_thinking
+        if self._editor_interrupted_ai:
+            self._controller.invalidate_ai()
 
         # Make a working copy of the board for editing
-        self._editor_board = self._controller.board.copy()
+        self._editor_board: Board = self._controller.board.copy()
         self.board_widget.set_board(self._editor_board)
         self.board_widget.set_selection()
         self.board_widget.set_capture_highlights([])
 
         # Default side-to-move in the editor
-        self._editor_turn = self._controller._current_turn
+        self._editor_turn = self._controller.current_turn
 
         # Enable editor mode on the widget
         self.board_widget.editor_mode = True
@@ -952,22 +902,9 @@ class MainWindow(QMainWindow):
     def _editor_cancel(self):
         """Cancel editing and restore the previous game state."""
         self.exit_editor_mode()
-        # Restore snapshot
-        self._controller._positions = self._editor_saved_positions
-        self._controller._replay_history = self._editor_saved_replay
-        self._controller._ply_count = self._editor_saved_ply
-        self._controller._current_turn = self._editor_saved_turn
-        self._controller._player_color = self._editor_saved_player_color
-        self._controller.board = self._editor_saved_board
-        self._controller._position_counts = self._editor_saved_position_counts
-        self._controller.board_changed.emit()
-        self._controller.turn_changed.emit(self._controller._current_turn)
-        self._controller.selection_changed.emit(None, None)
-        self._controller.capture_highlights_changed.emit([])
-
-        # If it was the computer's turn when editor was entered, restart AI.
-        # enter_editor_mode kills the AI thread, so we must re-launch it.
-        if self._controller._current_turn == self._controller._computer_color:
+        self._controller.jump_to_ply(self._controller.ply_count)
+        # A game opened for browsing can be idle on the computer's turn.
+        if self._editor_interrupted_ai:
             self._controller._start_computer_turn()
 
     def _start_game_from_position(self, board, turn: Color):
@@ -993,6 +930,7 @@ class MainWindow(QMainWindow):
         # --- Игра menu ---
         self._act_new.setEnabled(not editor and not thinking)
         self._act_load.setEnabled(not editor and not thinking)
+        self._act_browse_db.setEnabled(not editor and not thinking)
         self._act_save.setEnabled(not editor and not thinking and has_game)
         self._act_undo.setEnabled(not editor and not thinking and has_moves)
         self._act_hint.setEnabled(not editor and not thinking)

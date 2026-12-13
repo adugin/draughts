@@ -184,7 +184,10 @@ class BoardWidget(QWidget):
     def set_board(self, board: Board):
         """Update the displayed board and repaint."""
         self._board = board
-        self.update()
+        self._hover_legal_moves = []
+        self._hint_cells = []
+        self._hint_timer.stop()
+        self.hint_squares = None
 
     def set_selection(self, x: int | None = None, y: int | None = None):
         """Highlight selected piece, or clear if x/y is None."""
@@ -213,7 +216,9 @@ class BoardWidget(QWidget):
 
     def set_turn_indicator(self, color: str | Color):
         """Set which side's turn it is."""
-        self._turn_color = color
+        if color != self._turn_color:
+            self._hover_legal_moves = []
+        self._turn_color = Color(color)
         self.update()
 
     def set_theme(self, theme: str) -> None:
@@ -614,7 +619,8 @@ class BoardWidget(QWidget):
         if captures:
             for path in captures:
                 if len(path) >= 2:
-                    destinations.append(path[-1])
+                    # The next click is the first landing, even for a closed path.
+                    destinations.append(path[1])
         elif not self._board.has_any_capture(self._turn_color):
             destinations = list(self._board.get_valid_moves(x, y))
         # Deduplicate while preserving order

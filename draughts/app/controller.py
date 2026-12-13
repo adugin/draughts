@@ -7,153 +7,23 @@ validation, AI execution (in a worker thread), and save/load.
 from __future__ import annotations
 
 import logging
+from collections import Counter
+from itertools import pairwise
 from typing import ClassVar
 
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
-from draughts.config import AUTOSAVE_FILENAME, BOARD_SIZE, Color, GameSettings, get_data_dir, migrate_difficulty
+from draughts.config import AUTOSAVE_FILENAME, BOARD_SIZE, Color, GameSettings, get_data_dir
 from draughts.game.ai import AIEngine, AIMove, _zobrist_hash
 from draughts.game.board import Board
-from draughts.game.pdn import PDNGame, load_pdn_file, write_pdn, xy_to_square
+from draughts.game.gametree import GameTree
+from draughts.game.pdn import PDNGame, game_from_positions, load_pdn_file, write_pdn
+from draughts.game.pdn import _infer_pdn_move as _infer_pdn_move_from_boards  # noqa: F401 - compatibility
+from draughts.game.replay import apply_pdn_move as _apply_pdn_move  # noqa: F401 - compatibility
+from draughts.game.replay import replay_pdn_game
 from draughts.game.save import GameSave, autosave, load_game, save_game
 
 logger = logging.getLogger("draughts.controller")
-
-
-# ---------------------------------------------------------------------------
-# PDN move helpers (module-level, no Qt dependency)
-# ---------------------------------------------------------------------------
-
-
-def _infer_pdn_move_from_boards(before: Board, after: Board) -> str | None:
-    """Infer a PDN numeric move token from two consecutive board states.
-
-    Returns a string like '22-17', '9x18' or the full capture chain
-    '9x18x25' when the move is a multi-jump.
-
-    Implementation note (fix for PDN-WRITER-1): the previous version
-    diffed the two grids and classified each vanished piece as either
-    "source" or "capture" — but it treated every vanished piece as a
-    source, making multi-jump captures ambiguous and returning None.
-    Multi-jump plies were then silently dropped from the saved PDN,
-    shifting every subsequent ply by one and breaking color alternation.
-
-    The correct approach — and what we do now — is to enumerate every
-    legal move from the *before* board and return the one whose
-    resulting position matches *after*. This always recovers the full
-    path (including intermediate landing squares for multi-jumps) and
-    naturally rejects impossible state transitions.
-    """
-    import numpy as np
-
-    from draughts.config import Color
-    from draughts.game.ai import _generate_all_moves
-    from draughts.game.ai.moves import _apply_move
-
-    diff = before.grid != after.grid
-    if not np.any(diff):
-        return None
-
-    changed = list(zip(*np.where(diff), strict=False))
-
-    # Fast path for a plain non-capture (exactly 2 squares changed:
-    # one vanished, one appeared). The OLD inferrer was correct for
-    # this case; we keep it to preserve round-trip on imported PDNs
-    # whose pieces may not match the expected side-to-move (e.g.
-    # post-flip/post-load sequences).
-    sources: list[tuple[int, int]] = []
-    dests: list[tuple[int, int]] = []
-    captures: list[tuple[int, int]] = []
-    for y, x in changed:
-        bp = int(before.grid[y, x])
-        ap = int(after.grid[y, x])
-        if bp != 0 and ap == 0:
-            # Piece gone — could be source OR captured. Defer decision.
-            sources.append((int(x), int(y)))
-        elif bp == 0 and ap != 0:
-            dests.append((int(x), int(y)))
-        elif bp != 0 and ap != 0 and abs(bp) != abs(ap):
-            dests.append((int(x), int(y)))  # in-place promotion
-
-    if len(dests) != 1:
-        # Unexpected — multi-piece appearance shouldn't happen in one ply.
-        return None
-    tx, ty = dests[0]
-    dest_piece = int(after.grid[ty, tx])
-    color = Color.WHITE if dest_piece < 0 else Color.BLACK
-
-    # The source of the mover has the same colour as the destination
-    # piece (modulo pawn→king promotion). Captures have the opposite
-    # colour. Partition `sources` by colour:
-    own: list[tuple[int, int]] = []
-    opp: list[tuple[int, int]] = []
-    for sx, sy in sources:
-        bp = int(before.grid[sy, sx])
-        if (bp < 0) == (dest_piece < 0):
-            own.append((sx, sy))
-        else:
-            opp.append((sx, sy))
-            captures.append((sx, sy))
-
-    # In simple move there is 1 own-source, 0 captures. In a capture
-    # there is 1 own-source (may be 0 if the destination square also
-    # appears in own-sources for in-place promotion) and ≥1 captures.
-    if not captures and len(own) == 1 and len(sources) == 1:
-        # Pure simple move.
-        try:
-            return f"{xy_to_square(*own[0])}-{xy_to_square(tx, ty)}"
-        except ValueError:
-            return None
-
-    # Capture — possibly multi-jump. Enumerate legal captures from
-    # *before* that end at (tx, ty); match against the exact resulting
-    # grid. This recovers the full intermediate-square path (the bug
-    # that silently dropped multi-jump plies from saved PDN).
-    #
-    # We try the deduced colour first, then the opposite colour as a
-    # defensive fallback (some legacy PDN states have inconsistent
-    # side-to-move due to the pre-audit writer bugs).
-    colour_order: list[Color] = [color, color.opponent]
-    for c in colour_order:
-        for kind, path in _generate_all_moves(before, c):
-            if kind != "capture":
-                continue
-            if path[-1] != (tx, ty):
-                continue
-            child = _apply_move(before, kind, path)
-            if np.array_equal(child.grid, after.grid):
-                try:
-                    squares = [xy_to_square(x, y) for x, y in path]
-                    return "x".join(str(sq) for sq in squares)
-                except ValueError:
-                    return None
-
-    return None
-
-
-def _apply_pdn_move(board: Board, pdn_move: str) -> None:
-    """Apply a PDN numeric move to a board in-place.
-
-    Supports simple moves ('22-17'), single captures ('9x18'), and
-    multi-jump captures ('9x18x27').
-    Raises ValueError if the move cannot be applied.
-    """
-    from draughts.game.pdn import square_to_xy
-
-    is_capture = "x" in pdn_move
-    sep = "x" if is_capture else "-"
-    parts = pdn_move.split(sep)
-    squares = [square_to_xy(int(p.strip())) for p in parts]
-
-    if not is_capture:
-        if len(squares) != 2:
-            raise ValueError(f"Invalid simple move: {pdn_move!r}")
-        x1, y1 = squares[0]
-        x2, y2 = squares[1]
-        board.execute_move(x1, y1, x2, y2)
-    else:
-        # Build a full path for execute_capture_path
-        board.execute_capture_path(squares)
 
 
 class AIWorker(QObject):
@@ -235,7 +105,8 @@ class GameController(QObject):
         # load_game_from_pdn so that re-export preserves variations and
         # annotations (M5.b). None means "no imported tree"; save then
         # falls back to inferring the main line from _positions.
-        self._game_tree = None  # type: GameTree | None
+        self._game_tree: GameTree | None = None
+        self._pdn_headers: dict[str, str] = {}
 
         # Draw rule counters (FMJD)
         self._quiet_plies: int = 0  # plies without captures or pawn moves
@@ -254,8 +125,10 @@ class GameController(QObject):
         self._ai_generation: int = 0
 
         # Record initial position
-        self._positions.append(self.board.to_position_string())
-        self._replay_history.append(self.board.to_position_string())
+        pos = self.board.to_position_string()
+        self._positions.append(pos)
+        self._replay_history.append(pos)
+        self._position_counts[pos] = 1
 
     # --- New game ---
 
@@ -264,50 +137,94 @@ class GameController(QObject):
         self.new_game_from_position(Board(), Color.WHITE)
 
     def new_game_from_position(self, board: Board, turn: Color):
-        """Reset everything for a new game from an arbitrary position.
+        """Start from the editor, a pasted FEN or the ordinary opening."""
+        self._replace_game([board.to_position_string()], turn)
 
-        This is the single point of initialization for all game state.
-        Both new_game() and the board editor "play from here" call this,
-        ensuring no private field is forgotten.
-        """
-        self.board = board
-        self._current_turn = turn
-        # Remember the side that starts this game so jump_to_ply can
-        # compute correct turns for FEN-loaded black-to-move games.
-        self._game_start_color = turn
-        self._computer_color = Color.BLACK if not self.settings.invert_color else Color.WHITE
-        self._player_color = Color.WHITE if not self.settings.invert_color else Color.BLACK
-        self._selected = None
-        self._capture_path = []
-        pos = board.to_position_string()
-        self._positions = [pos]
-        self._replay_history = [pos]
-        self._ply_count = 0
-        self._game_started = turn != Color.WHITE  # custom position = game already in progress
-        self._position_counts = {pos: 1}
-        self._quiet_plies = 0
-        self._kings_only_plies = 0
-        # Reset imported variation tree — a new game starts a fresh main
-        # line with no variations (M5.b).
-        self._game_tree = None
-        # Bump generation so any in-flight AI worker from the previous game
-        # is dropped when it finishes (BUG-10). NB: we do NOT clear
-        # _pending_ai — Python refs keep stale workers alive until their
-        # run() returns and the finished-handler's stale path cleans them.
+    def invalidate_ai(self) -> None:
+        """Detach the worker without blocking Qt. Its late result only cleans up."""
         self._ai_generation += 1
         if self._ai_thread is not None and self._ai_worker is not None:
             self._pending_ai.append((self._ai_thread, self._ai_worker))
         self._ai_thread = None
         self._ai_worker = None
+        self.ai_thinking.emit(False)
+        self.message_changed.emit("")
 
+    def _replace_game(
+        self,
+        positions: list[str],
+        start_color: Color,
+        *,
+        replay: list[str] | None = None,
+        tree: GameTree | None = None,
+        headers: dict[str, str] | None = None,
+        start_ai: bool = True,
+    ) -> None:
+        """Install a fully decoded game. Database browsing keeps the engine idle."""
+        self.invalidate_ai()
+        self._player_color = Color.BLACK if self.settings.invert_color else Color.WHITE
+        self._computer_color = self._player_color.opponent
+        self._positions = positions
+        self._replay_history = replay or positions.copy()
+        self._game_tree = tree
+        self._pdn_headers = dict(headers or {})
+        self._game_start_color = start_color
+        self.board = Board(empty=True)
+        self._restore_ply(len(positions) - 1)
+        if (
+            start_ai
+            and self._current_turn == self._computer_color
+            and self.board.check_game_over(
+                self._position_counts,
+                quiet_plies=self._quiet_plies,
+                kings_only_plies=self._kings_only_plies,
+            )
+            is None
+        ):
+            self._start_computer_turn()
+
+    def _restore_ply(self, ply: int) -> None:
+        """Restore all state derived from the active history, excluding future moves."""
+        self._ply_count = ply
+        self._current_turn = self._game_start_color if ply % 2 == 0 else self._game_start_color.opponent
+        self._game_started = ply > 0 or self._game_start_color == Color.BLACK
+        self._selected = None
+        self._capture_path = []
+        history = self._positions[: ply + 1]
+        self.board.load_from_position_string(history[-1])
+        self._position_counts = Counter(history)
+        self._quiet_plies = self._kings_only_plies = 0
+        for before, after in pairwise(history):
+            # Captures increase the empty-square count even when the mover
+            # returns to its source. A promotion also vacates a pawn square.
+            self._update_draw_counters(
+                after.count("n") > before.count("n"),
+                was_pawn_move=any(a in "bw" and a != b for a, b in zip(before, after, strict=True)),
+                position=after,
+            )
         self.last_move_changed.emit(None)
         self.board_changed.emit()
         self.turn_changed.emit(self._current_turn)
         self.selection_changed.emit(None, None)
         self.capture_highlights_changed.emit([])
 
-        if turn == self._computer_color:
-            self._start_computer_turn()
+    def _truncate_history(self, ply: int) -> None:
+        del self._positions[ply + 1 :]
+        del self._replay_history[ply + 1 :]
+        self._game_tree = None
+        self._pdn_headers.clear()
+
+    def _record_move(self, was_capture: bool, was_pawn_move: bool) -> None:
+        """Commit a player or engine move, replacing any abandoned continuation."""
+        self._truncate_history(self._ply_count)
+        self._ply_count += 1
+        self._game_started = True
+        self._current_turn = self._current_turn.opponent
+        pos = self.board.to_position_string()
+        self._update_draw_counters(was_capture, was_pawn_move=was_pawn_move, position=pos)
+        self._positions.append(pos)
+        self._replay_history.append(pos)
+        self._position_counts[pos] = self._position_counts.get(pos, 0) + 1
 
     # --- Player input ---
 
@@ -340,8 +257,9 @@ class GameController(QObject):
             self._select_piece(x, y)
             return
 
-        # Click on empty square → try move or capture
-        if piece == Board.EMPTY:
+        # A capture can return to its origin. The mover is still drawn
+        # there until the player has selected the whole path.
+        if piece == Board.EMPTY or (self._capture_path and (x, y) == (sx, sy)):
             self._try_move(sx, sy, x, y)
 
     def on_cell_right_click(self, x: int, y: int):
@@ -452,19 +370,9 @@ class GameController(QObject):
         was_pawn_move: bool = False,
     ):
         """Finalize player's move — record, switch turns, start AI."""
-        self._ply_count += 1
-        self._update_draw_counters(was_capture, was_pawn_move=was_pawn_move)
-        self._game_started = True
+        self._record_move(was_capture, was_pawn_move)
         self._selected = None
         self._capture_path = []
-        # Any new move makes an imported PDN tree stale — the game has
-        # diverged from the loaded variation structure (M5.b).
-        self._game_tree = None
-
-        pos = self.board.to_position_string()
-        self._positions.append(pos)
-        self._replay_history.append(pos)
-        self._position_counts[pos] = self._position_counts.get(pos, 0) + 1
 
         if from_sq is not None and to_sq is not None:
             self.last_move_changed.emit((from_sq, to_sq))
@@ -478,7 +386,6 @@ class GameController(QObject):
 
         self._do_autosave()
 
-        self._current_turn = self._computer_color
         self.turn_changed.emit(self._current_turn)
         self._start_computer_turn()
 
@@ -499,7 +406,7 @@ class GameController(QObject):
         """
         counts: dict[int, int] = {}
         start = self._game_start_color
-        for i, s in enumerate(self._positions):
+        for i, s in enumerate(self._positions[: self._ply_count + 1]):
             turn_i = start if i % 2 == 0 else start.opponent
             tmp = Board(empty=True)
             tmp.load_from_position_string(s)
@@ -514,9 +421,6 @@ class GameController(QObject):
         bumps the token before the worker finishes, its result is discarded
         in _on_ai_finished.
         """
-        self.message_changed.emit("Думаю...")
-        self.ai_thinking.emit(True)
-
         generation = self._ai_generation
         self._ai_thread = QThread()
         engine = AIEngine(
@@ -541,6 +445,8 @@ class GameController(QObject):
         self._ai_thread.started.connect(self._ai_worker.run)
         self._ai_worker.finished.connect(self._on_ai_finished)
         self._ai_thread.start()
+        self.message_changed.emit("Думаю...")
+        self.ai_thinking.emit(True)
 
     def _on_ai_finished(self, result: AIMove | None, generation: int):
         """Handle AI computation result."""
@@ -575,9 +481,6 @@ class GameController(QObject):
             logger.exception("CRASH in _on_ai_finished")
 
     def _on_ai_finished_inner(self, result: AIMove | None):
-        self.ai_thinking.emit(False)
-        self.message_changed.emit("")
-
         if self._ai_thread is not None:
             self._ai_thread.quit()
             self._ai_thread.wait()
@@ -587,6 +490,8 @@ class GameController(QObject):
             self._ai_worker = None
             self._ai_thread = None
 
+        self.ai_thinking.emit(False)
+        self.message_changed.emit("")
         if result is None:
             self.game_over.emit("Вы выиграли!")
             return
@@ -608,16 +513,7 @@ class GameController(QObject):
             logger.warning(f"Unknown AI move kind: {result.kind}")
             return
 
-        self._ply_count += 1
-        self._update_draw_counters(result.kind == "capture", was_pawn_move=was_pawn_move)
-
-        pos = self.board.to_position_string()
-        self._positions.append(pos)
-        self._replay_history.append(pos)
-        self._position_counts[pos] = self._position_counts.get(pos, 0) + 1
-
-        self._current_turn = self._player_color
-
+        self._record_move(result.kind == "capture", was_pawn_move)
         self.last_move_changed.emit((ai_from, ai_to))
         self.board_changed.emit()
         self.turn_changed.emit(self._current_turn)
@@ -648,20 +544,12 @@ class GameController(QObject):
         ):
             return
 
-        # Invalidate any running AI worker via the generation token so its
-        # move (if any) does not get applied to the post-resignation board.
-        self._ai_generation += 1
-        if self._ai_thread is not None and self._ai_worker is not None:
-            self._pending_ai.append((self._ai_thread, self._ai_worker))
-        self._ai_thread = None
-        self._ai_worker = None
+        self.invalidate_ai()
 
         # Clear transient UI state.
         self._selected = None
         self._capture_path = []
 
-        self.ai_thinking.emit(False)
-        self.message_changed.emit("")
         self.selection_changed.emit(None, None)
         self.capture_highlights_changed.emit([])
         self.game_over.emit("Вы сдались.")
@@ -708,15 +596,7 @@ class GameController(QObject):
             self.message_changed.emit("Сначала завершите взятие")
             return
 
-        # Invalidate any in-flight AI worker. Its result will be dropped by
-        # _on_ai_finished via generation mismatch. Stash Python refs in
-        # _pending_ai so neither Qt nor Python GC collects them until the
-        # stale worker finishes and the finished-handler cleans up.
-        self._ai_generation += 1
-        if self._ai_thread is not None and self._ai_worker is not None:
-            self._pending_ai.append((self._ai_thread, self._ai_worker))
-        self._ai_thread = None
-        self._ai_worker = None
+        self.invalidate_ai()
 
         # Swap role bindings. _current_turn (absolute side-to-move) is untouched.
         self._player_color, self._computer_color = self._computer_color, self._player_color
@@ -726,8 +606,6 @@ class GameController(QObject):
         self._selected = None
         self._capture_path = []
 
-        self.ai_thinking.emit(False)
-        self.message_changed.emit("")
         self.selection_changed.emit(None, None)
         self.capture_highlights_changed.emit([])
         self.last_move_changed.emit(None)
@@ -755,48 +633,10 @@ class GameController(QObject):
         if self._ai_thread is not None:
             return
 
-        # Undo 2 plies (player + AI) when possible, otherwise 1
-        undo_count = 2 if self._ply_count >= 2 else 1
-        self._ply_count -= undo_count
-        # Decrement position counts for the two undone positions
-        for pos in self._positions[self._ply_count + 1 :]:
-            cnt = self._position_counts.get(pos, 1)
-            if cnt <= 1:
-                self._position_counts.pop(pos, None)
-            else:
-                self._position_counts[pos] = cnt - 1
-        if len(self._positions) > self._ply_count + 1:
-            self._positions = self._positions[: self._ply_count + 1]
-        if len(self._replay_history) > self._ply_count + 1:
-            self._replay_history = self._replay_history[: self._ply_count + 1]
-
-        self.board.load_from_position_string(self._positions[-1])
-
-        self._selected = None
-        self._capture_path = []
-        # Derive turn from game start color + ply parity. The previous
-        # unconditional `= self._player_color` was wrong whenever we
-        # undid a single computer ply (e.g. the player plays Black and
-        # undoes the computer's opening move before responding): the
-        # reconstructed turn should be the *computer's* side, not the
-        # player's. ``_game_start_color`` is the side to move at ply 0.
-        start = getattr(self, "_game_start_color", Color.WHITE)
-        self._current_turn = start if self._ply_count % 2 == 0 else start.opponent
-        # Undo invalidates any loaded PDN variation tree: the game now
-        # diverges from the original main line, so re-emitting the tree
-        # on save would produce a stale/incorrect RAV. Drop it — save
-        # will fall back to the linear move history.
-        self._game_tree = None
-
-        self.last_move_changed.emit(None)
-        self.board_changed.emit()
-        self.turn_changed.emit(self._current_turn)
-        self.selection_changed.emit(None, None)
-        self.capture_highlights_changed.emit([])
-
-        # If the reconstructed turn is the computer's, kick off its
-        # move — otherwise the UI would sit idle with no visible cue
-        # that it's the engine's turn (symmetric with new_game()).
+        target = max(0, self._ply_count - 2)
+        self._truncate_history(target)
+        self._restore_ply(target)
+        self._do_autosave()
         if self._current_turn == self._computer_color:
             self._start_computer_turn()
 
@@ -818,25 +658,13 @@ class GameController(QObject):
         if not self._positions:
             return
         target = max(0, min(int(ply), len(self._positions) - 1))
-        self._ply_count = target
-        self.board.load_from_position_string(self._positions[target])
-        self._selected = None
-        self._capture_path = []
-        # Side to move flips each ply starting from _game_start_color
-        # (HIGH-01 fix: was hardcoded Color.WHITE, broke FEN-loaded PDN
-        # where Black moves first).
-        start = self._game_start_color
-        self._current_turn = start if target % 2 == 0 else start.opponent
-
-        self.last_move_changed.emit(None)
-        self.board_changed.emit()
-        self.turn_changed.emit(self._current_turn)
-        self.selection_changed.emit(None, None)
-        self.capture_highlights_changed.emit([])
+        self._restore_ply(target)
 
     # --- Draw counters (FMJD endgame rules) ---
 
-    def _update_draw_counters(self, was_capture: bool, *, was_pawn_move: bool = False) -> None:
+    def _update_draw_counters(
+        self, was_capture: bool, *, was_pawn_move: bool = False, position: str | None = None
+    ) -> None:
         """Update quiet-move and kings-only counters after a half-move.
 
         FMJD no-progress rule resets on captures OR pawn advances. The
@@ -846,17 +674,14 @@ class GameController(QObject):
         when a pawn actually moves — so a 30-move quiet phase with
         still-immobile pawns could incorrectly terminate the game.
         """
-        import numpy as np
-
         if was_capture or was_pawn_move:
             self._quiet_plies = 0
         else:
             self._quiet_plies += 1
 
         # Kings-only plies: count consecutive plies where all pieces are kings
-        grid = self.board.grid
-        has_pawns = bool(np.any(np.abs(grid[grid != 0]) == 1))
-        if has_pawns:
+        pos = position or self.board.to_position_string()
+        if "b" in pos or "w" in pos:
             self._kings_only_plies = 0
         else:
             self._kings_only_plies += 1
@@ -896,236 +721,61 @@ class GameController(QObject):
 
     # --- Save / Load ---
 
-    def save_current_game(self, filepath: str):
-        """Save current game to file."""
-        gs = GameSave(
+    def _snapshot(self) -> GameSave:
+        """A JSON resume point ends at the displayed position."""
+        return GameSave(
             difficulty=self.settings.difficulty,
-            speed=1,
             remind=self.settings.remind,
-            sound_effect=False,
             pause=self.settings.pause,
             invert_color=self.settings.invert_color,
-            positions=list(self._positions),
-            replay_positions=list(self._replay_history),
+            search_depth=self.settings.search_depth,
+            start_color=self._game_start_color,
+            positions=self._positions[: self._ply_count + 1],
+            replay_positions=self._replay_history[: self._ply_count + 1],
         )
-        save_game(filepath, gs)
 
-    def load_saved_game(self, filepath: str):
-        """Load a game from file."""
+    def save_current_game(self, filepath: str) -> None:
+        save_game(filepath, self._snapshot())
+
+    def open_game(self, filepath: str) -> None:
+        """Use the same file selection rules for startup and the Open dialog."""
+        if filepath.lower().endswith(".pdn"):
+            self.load_game_from_pdn(filepath)
+        else:
+            self.load_saved_game(filepath)
+
+    def load_saved_game(self, filepath: str) -> None:
         gs = load_game(filepath)
-        self.settings.difficulty = migrate_difficulty(gs.difficulty)
+        self.settings.difficulty = gs.difficulty
         self.settings.remind = gs.remind
         self.settings.pause = gs.pause
         self.settings.invert_color = gs.invert_color
-        # Reconcile role bindings with the loaded invert_color flag (BUG-1).
-        # Without this, a save made after flip_sides would resume with the
-        # wrong player/computer color mapping.
-        self._player_color = Color.BLACK if gs.invert_color else Color.WHITE
-        self._computer_color = Color.WHITE if gs.invert_color else Color.BLACK
-
-        # Invalidate any in-flight worker from the previous session (BUG-10).
-        self._ai_generation += 1
-        if self._ai_thread is not None and self._ai_worker is not None:
-            self._pending_ai.append((self._ai_thread, self._ai_worker))
-        self._ai_thread = None
-        self._ai_worker = None
-
-        self._positions = list(gs.positions)
-        self._replay_history = list(gs.replay_positions) if gs.replay_positions else list(gs.positions)
-        self._ply_count = len(self._positions) - 1
-
-        if self._positions:
-            self.board.load_from_position_string(self._positions[-1])
-        else:
-            self.board = Board()
-
-        # Rebuild position counts from the loaded history so 3-fold
-        # repetition detection works correctly for the loaded game.
-        self._position_counts = {}
-        for pos in self._positions:
-            self._position_counts[pos] = self._position_counts.get(pos, 0) + 1
-
-        # JSON saves always start from the standard opening (White moves
-        # first) — they predate PDN/FEN support. Explicitly reset
-        # _game_start_color so a prior load of a FEN-black-to-move PDN
-        # doesn't leak into jump_to_ply / save_game_as_pdn for the newly
-        # loaded JSON game.
-        self._game_start_color = Color.WHITE
-        self._current_turn = Color.WHITE if self._ply_count % 2 == 0 else Color.BLACK
-        self._selected = None
-        self._capture_path = []
-        self._quiet_plies = 0
-        self._kings_only_plies = 0
-        self._game_started = self._ply_count > 0
-        # Any imported variation tree is from the previous game and must
-        # not bleed into the newly loaded one (a later save_game_as_pdn
-        # would otherwise write out a tree whose moves don't match the
-        # current main-line positions).
-        self._game_tree = None
-
-        self.board_changed.emit()
-        self.turn_changed.emit(self._current_turn)
-        self.selection_changed.emit(None, None)
-        self.capture_highlights_changed.emit([])
-
-        if self._current_turn == self._computer_color:
-            self._start_computer_turn()
+        self.settings.search_depth = gs.search_depth
+        self._replace_game(gs.positions or [Board().to_position_string()], gs.start_color, replay=gs.replay_positions)
 
     def save_game_as_pdn(self, filepath: str) -> None:
-        """Save current game history as a PDN file.
-
-        Reconstructs algebraic moves from consecutive board positions,
-        converts to PDN numeric notation, and writes a single-game PDN file.
-        Autosave is NOT affected — that stays JSON.
-        """
-        from draughts.game.pdn import RUSSIAN_DRAUGHTS_GAMETYPE, _today_date_str
-
-        moves: list[str] = []
-        for i in range(len(self._positions) - 1):
-            board_before = Board()
-            board_before.load_from_position_string(self._positions[i])
-            board_after = Board()
-            board_after.load_from_position_string(self._positions[i + 1])
-            pdn_move = _infer_pdn_move_from_boards(board_before, board_after)
-            if pdn_move:
-                moves.append(pdn_move)
-
-        # Determine result from last known position
-        last_pos = self._positions[-1] if self._positions else ""
-        has_black = "b" in last_pos or "B" in last_pos
-        has_white = "w" in last_pos or "W" in last_pos
-        if has_black and not has_white:
-            result = "0-1"
-        elif has_white and not has_black:
-            result = "1-0"
-        else:
-            result = "*"
-
-        headers = {
-            "Event": "?",
-            "Site": "?",
-            "Date": _today_date_str(),
-            "Round": "?",
-            "White": "?",
-            "Black": "?",
-            "Result": result,
-            "GameType": RUSSIAN_DRAUGHTS_GAMETYPE,
-        }
-
-        # A game that did not start as White-to-move from the standard
-        # setup (e.g. loaded from a FEN-carrying PDN) must write SetUp/FEN
-        # back out: pdngame_to_string derives black-first move numbering
-        # ("1... ") solely from the FEN header, and a later re-load
-        # defaults to White at ply 0 without it — corrupting the
-        # round-trip (audit #7 BUG-1).
-        if self._positions:
-            start_pos = self._positions[0]
-            if self._game_start_color != Color.WHITE or start_pos != Board().to_position_string():
-                from draughts.game.fen import board_to_fen
-
-                start_board = Board()
-                start_board.load_from_position_string(start_pos)
-                headers["SetUp"] = "1"
-                headers["FEN"] = board_to_fen(start_board, self._game_start_color)
-
-        game = PDNGame(
-            headers=headers,
-            moves=moves,
-            # If this game was loaded from a PDN carrying variations/
-            # annotations, write them back out (M5.b).
-            tree=self._game_tree,
-        )
+        """PDN exports the entire main line, even when browsing an earlier move."""
+        game = game_from_positions(self._positions, self._game_start_color, self._game_tree)
+        # An unmodified imported game may have ended by resignation or
+        # agreement, which cannot be inferred from its last board alone.
+        game.headers.update({k: v for k, v in self._pdn_headers.items() if k not in {"GameType", "SetUp", "FEN"}})
         write_pdn([game], filepath)
 
     def load_game_from_pdn(self, filepath: str) -> None:
-        """Load a game from a PDN file.
-
-        Replays all moves from the first game in the file, reconstructing
-        the position history. Starts the computer if it is its turn.
-        """
         games = load_pdn_file(filepath)
         if not games:
             raise ValueError(f"No games found in PDN file: {filepath}")
+        self.load_pdn_game(games[0])
 
-        pdn_game = games[0]
+    def load_pdn_game(self, game: PDNGame, *, start_ai: bool = True) -> None:
+        positions, start_color = replay_pdn_game(game)
+        self._replace_game(
+            positions, start_color, tree=game.tree, headers=game.headers, start_ai=start_ai and game.result == "*"
+        )
 
-        # Determine starting board (support SetUp/FEN positions)
-        fen_str = pdn_game.headers.get("FEN")
-        setup = pdn_game.headers.get("SetUp", "0")
-        if setup == "1" and fen_str:
-            from draughts.game.fen import parse_fen
-
-            start_board, start_color = parse_fen(fen_str)
-        else:
-            start_board = Board()
-            start_color = Color.WHITE
-
-        # Replay moves to build position list
-        positions: list[str] = [start_board.to_position_string()]
-        board = start_board.copy()
-
-        replay_truncated = False
-        for pdn_move in pdn_game.moves:
-            try:
-                _apply_pdn_move(board, pdn_move)
-                positions.append(board.to_position_string())
-            except Exception:
-                logger.warning(f"Could not apply PDN move {pdn_move!r}, stopping replay")
-                replay_truncated = True
-                break
-
-        self._positions = positions
-        self._replay_history = list(positions)
-        self._ply_count = len(positions) - 1
-
-        # Keep the variation tree so re-export via save_game_as_pdn
-        # preserves alternatives, comments and NAGs — otherwise a load/
-        # save round-trip would silently drop every non-main-line node.
-        # But only when the main line replayed fully — a truncated replay
-        # means our position no longer matches the tree's main line, so
-        # re-emitting RAV would produce a broken PDN.
-        self._game_tree = None if replay_truncated else pdn_game.tree
-
-        # Rebuild position counts from replayed history so 3-fold
-        # repetition detection works correctly for PDN-loaded games.
-        self._position_counts = {}
-        for pos in self._positions:
-            self._position_counts[pos] = self._position_counts.get(pos, 0) + 1
-
-        self.board.load_from_position_string(positions[-1])
-        # Remember side-to-move at ply 0 for jump_to_ply correctness
-        # (HIGH-01: FEN-loaded PDN may start with Black to move).
-        self._game_start_color = start_color
-        self._current_turn = start_color if self._ply_count % 2 == 0 else start_color.opponent
-        self._selected = None
-        self._capture_path = []
-        self._quiet_plies = 0
-        self._kings_only_plies = 0
-        self._game_started = self._ply_count > 0
-
-        self.board_changed.emit()
-        self.turn_changed.emit(self._current_turn)
-        self.selection_changed.emit(None, None)
-        self.capture_highlights_changed.emit([])
-
-        if self._current_turn == self._computer_color:
-            self._start_computer_turn()
-
-    def _do_autosave(self):
-        """Auto-save current game state."""
+    def _do_autosave(self) -> None:
         try:
-            filepath = str(get_data_dir() / AUTOSAVE_FILENAME)
-            gs = GameSave(
-                difficulty=self.settings.difficulty,
-                speed=1,
-                remind=self.settings.remind,
-                sound_effect=False,
-                pause=self.settings.pause,
-                invert_color=self.settings.invert_color,
-                positions=list(self._positions),
-                replay_positions=list(self._replay_history),
-            )
-            autosave(filepath, gs)
+            autosave(str(get_data_dir() / AUTOSAVE_FILENAME), self._snapshot())
         except Exception:
             logger.warning("Autosave failed", exc_info=True)
 

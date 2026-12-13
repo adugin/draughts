@@ -80,7 +80,7 @@ class GameSettings:
     remind: bool = True  # hint for mandatory captures
     pause: float = 0.5  # animation delay multiplier (snappy, matches competitors)
     invert_color: bool = False  # player plays black instead of white
-    search_depth: int = 0  # 0=auto (from difficulty), 1-10=manual override
+    search_depth: int = 0  # 0=auto (from difficulty), 1-16=manual override
     # UI extras (D15)
     board_theme: str = "dark_wood"  # "dark_wood" | "classic_light" (D18)
     show_coordinates: bool = True
@@ -127,7 +127,7 @@ def migrate_difficulty(old: int) -> int:
     Old mapping:  1 (Любитель) → 3 (Клубный ~1400)
                   2 (Нормал)   → 4 (Сильный клубный ~1700)
                   3 (Профи)    → 5 (Кандидат ~2000)
-    Values already in the new range (1-6) are returned unchanged.
+    Unversioned values 4-6 are already on the new scale and pass through.
     """
     if old in _OLD_TO_NEW:
         return _OLD_TO_NEW[old]

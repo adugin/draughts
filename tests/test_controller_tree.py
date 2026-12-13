@@ -40,7 +40,7 @@ def _write_pdn_with_variation(path: Path) -> None:
 [Result "*"]
 [GameType "25,W,8,8,A1,0"]
 
-1. 23-18 9-13 (1... 12-16 2. 27-23) 2. 18-15 5-9 *
+1. 23-18 9-13 (1... 12-16 2. 27-23) 2. 18-15 10x19 *
 """
     path.write_text(pdn, encoding="utf-8")
 

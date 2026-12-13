@@ -3,6 +3,7 @@
 Usage:
     python main.py                     # New game with default settings
     python main.py game.json           # Load saved game
+    python main.py game.pdn            # Load first game from PDN
     python main.py --resume            # Continue from autosave
     python main.py --difficulty 3      # Start at Professional level
     python main.py --black             # Play as black
@@ -53,7 +54,8 @@ def _auto_convert_legacy_json(data_dir: Path) -> list[str]:
             continue
         try:
             data = _json.loads(json_path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, ValueError):
+            logger.debug("Skipping unreadable JSON during migration: %s", json_path)
             continue
         if not isinstance(data, dict) or "positions" not in data:
             continue
@@ -75,7 +77,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "savefile",
         nargs="?",
         default=None,
-        help="JSON-файл сохранённой партии для загрузки при старте",
+        help="Файл партии PDN или JSON для загрузки при старте",
     )
     parser.add_argument(
         "--resume",
@@ -124,6 +126,7 @@ def main():
 
     app = QApplication(sys.argv)
     from draughts.config import APP_NAME
+
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(draughts.__version__)
 
@@ -143,6 +146,7 @@ def main():
 
     # Load saved user preferences (or defaults if no settings file)
     from draughts.config import load_settings
+
     controller.settings = load_settings()
 
     # CLI flags override saved settings
@@ -167,7 +171,7 @@ def main():
     # Load saved game or start new
     if load_path:
         try:
-            controller.load_saved_game(load_path)
+            controller.open_game(load_path)
             # Apply loaded invert_color flag to the widget — MainWindow
             # sampled it once in _connect_controller with the defaults, so
             # it would still be False here without an explicit sync.

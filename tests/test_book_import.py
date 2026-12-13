@@ -144,3 +144,40 @@ def test_import_falls_back_when_fen_malformed(tmp_path: Path):
     book = import_games(games, plies=1)
     default_hash = _zobrist_hash(Board().grid, Color.WHITE)
     assert default_hash in book._entries
+
+
+def test_invalid_ply_does_not_enter_book_or_continue_game():
+    from draughts.config import Color
+    from draughts.game.board import Board
+    from draughts.game.pdn import PDNGame
+
+    game = PDNGame(moves=["c3-d4", "g3-f4", "b6-a5"])
+    book = import_games([game])
+    assert book.total_moves() == 1
+    [(move, weight)] = book.probe_all(Board(), Color.WHITE)
+    assert move.path == [(2, 5), (3, 4)]
+    assert weight == 1
+
+
+def test_short_and_algebraic_capture_import_preserve_complete_book_path(tmp_path):
+    from draughts.game.ai.book import OpeningBook
+    from draughts.game.fen import parse_fen
+    from draughts.game.pdn import PDNGame
+
+    headers = {"SetUp": "1", "FEN": "W:W23:B9,18"}
+    board, turn = parse_fen(headers["FEN"])
+    games = [PDNGame(headers=headers, moves=[token]) for token in ("23x5", "e3:c5:a7", "23-19")]
+    book = import_games(games)
+    path = tmp_path / "book.json"
+    book.save(path)
+    [(move, weight)] = OpeningBook.load(path).probe_all(board, turn)
+    assert move.kind == "capture"
+    assert move.path == [(4, 5), (2, 3), (0, 1)]
+    assert weight == 2
+
+
+def test_ambiguous_closed_capture_does_not_enter_book():
+    from draughts.game.pdn import PDNGame
+
+    headers = {"SetUp": "1", "FEN": "B:W10,11,18,19:B14"}
+    assert import_games([PDNGame(headers=headers, moves=["14x14"])]).total_moves() == 0
