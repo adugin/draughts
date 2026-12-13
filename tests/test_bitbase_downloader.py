@@ -325,3 +325,64 @@ def test_existing_file_preserved_if_download_fails(local_http_server, tmp_path: 
         )
     # Old file untouched — atomic rename only happens on success.
     assert (dest / "f.gz").read_bytes() == b"old contents"
+
+
+@pytest.mark.parametrize("digest", ["", "0" * 63, "Z" * 64])
+def test_invalid_explicit_digest_rejected_before_download(tmp_path, digest):
+    with pytest.raises(BitbaseIntegrityUnavailableError):
+        download_bitbase("https://example.invalid/b.gz", tmp_path, expected_sha256=digest)
+
+
+def test_http_opt_in_does_not_allow_other_checksum_schemes(tmp_path):
+    with pytest.raises(BitbaseInsecureURLError):
+        download_bitbase("http://localhost/b.gz", tmp_path, sha256_url="ftp://example.invalid/hash", allow_http=True)
+
+
+def test_https_redirects_must_keep_transport_policy():
+    from draughts.tools.bitbase_downloader import _DownloadRedirects
+
+    handler = _DownloadRedirects(allow_http=False)
+    with pytest.raises(BitbaseInsecureURLError):
+        handler.redirect_request(None, None, 302, "", {}, "http://example.invalid/b.gz")
+
+
+def test_bounded_sidecar_and_filename_without_query(local_http_server, tmp_path):
+    base, directory = local_http_server
+    data = b"test payload"
+    (directory / "bitbase_4.json.gz").write_bytes(data)
+    dest = tmp_path / "dest"
+    checksum = directory / "sum"
+    digest = hashlib.sha256(data).hexdigest().upper()
+    args = {
+        "url": f"{base}/bitbase_4.json.gz?download=1",
+        "dest_dir": dest,
+        "sha256_url": f"{base}/sum",
+        "allow_http": True,
+    }
+    checksum.write_text(digest + " " * 4096, encoding="ascii")
+    with pytest.raises(BitbaseSizeExceededError):
+        download_bitbase(**args)
+    assert not list(dest.iterdir())
+    checksum.write_text(digest + "  bitbase_4.json.gz", encoding="ascii")
+    result = download_bitbase(**args)
+    assert result.path == dest / "bitbase_4.json.gz"
+    assert result.path.read_bytes() == data
+
+
+def test_failed_callback_leaves_no_partial_file(local_http_server, tmp_path):
+    base, directory = local_http_server
+    data = b"payload"
+    (directory / "f.gz").write_bytes(data)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    (dest / "f.gz").write_bytes(b"old")
+
+    def fail(*_):
+        raise RuntimeError("callback")
+
+    with pytest.raises(RuntimeError, match="callback"):
+        download_bitbase(
+            f"{base}/f.gz", dest, expected_sha256=hashlib.sha256(data).hexdigest(), allow_http=True, on_progress=fail
+        )
+    assert list(dest.iterdir()) == [dest / "f.gz"]
+    assert (dest / "f.gz").read_bytes() == b"old"

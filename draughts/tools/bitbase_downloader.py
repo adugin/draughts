@@ -30,11 +30,14 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import urlsplit
 
 logger = logging.getLogger("draughts.bitbase_downloader")
 
@@ -111,34 +114,44 @@ def resolve_sha256_url(sha256_url: str | None = None) -> str:
     return os.environ.get("DRAUGHTS_BITBASE_SHA256_URL", DEFAULT_BITBASE_SHA256_URL)
 
 
-def _fetch_expected_sha256(sha256_url: str, timeout: float = 10.0) -> str | None:
-    """Fetch the .sha256 text file; return the hex digest or None on failure."""
-    try:
-        with urllib.request.urlopen(sha256_url, timeout=timeout) as resp:  # noqa: S310
-            raw = resp.read().decode("ascii", errors="ignore").strip()
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        logger.warning("SHA256 fetch failed from %s: %s", sha256_url, exc)
-        return None
-    # File may be "<hex>  filename\n" or just "<hex>"; take the first token.
-    first = raw.split()[0] if raw else ""
-    if len(first) == 64 and all(c in "0123456789abcdefABCDEF" for c in first):
-        return first.lower()
-    logger.warning("SHA256 file content malformed: %r", raw[:80])
-    return None
+_MAX_CHECKSUM_BYTES = 4096
 
 
 def _validate_url_scheme(url: str, *, allow_http: bool) -> None:
-    """Raise BitbaseInsecureURLError if url is non-https and allow_http=False."""
-    scheme = url.split(":", 1)[0].lower()
-    if scheme == "https":
+    """The local HTTP option never enables other URL schemes."""
+    parsed = urlsplit(url)
+    if parsed.hostname and (parsed.scheme == "https" or (allow_http and parsed.scheme == "http")):
         return
-    if scheme == "http" and allow_http:
-        logger.warning("Insecure HTTP download allowed via allow_http=True (%s)", url)
-        return
-    raise BitbaseInsecureURLError(
-        f"Refusing to download from {scheme!r} URL. "
-        "Pass allow_http=True or set DRAUGHTS_ALLOW_HTTP=1 for local testing."
-    )
+    raise BitbaseInsecureURLError(f"Invalid download URL or unsupported scheme {parsed.scheme!r}")
+
+
+class _DownloadRedirects(urllib.request.HTTPRedirectHandler):
+    """Apply the same transport policy to each hop, including release mirrors."""
+
+    def __init__(self, allow_http: bool):
+        super().__init__()
+        self.allow_http = allow_http
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_url_scheme(newurl, allow_http=self.allow_http)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch_expected_sha256(opener: urllib.request.OpenerDirector, sha256_url: str, timeout: float) -> str | None:
+    """Read one bounded checksum file in '<hex> [filename]' format."""
+    try:
+        with opener.open(sha256_url, timeout=timeout) as resp:
+            raw: bytes = resp.read(_MAX_CHECKSUM_BYTES + 1)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        logger.warning("SHA256 fetch failed: %s", exc)
+        return None
+    if len(raw) > _MAX_CHECKSUM_BYTES:
+        raise BitbaseSizeExceededError("SHA256 file exceeds size limit")
+    fields = raw.split(maxsplit=1)
+    if fields and re.fullmatch(rb"[0-9a-fA-F]{64}", fields[0]):
+        return fields[0].decode("ascii").lower()
+    logger.warning("Malformed SHA256 file")
+    return None
 
 
 def download_bitbase(
@@ -183,23 +196,27 @@ def download_bitbase(
         BitbaseDownloadCancelledError — cancel_flag[0] became True.
         BitbaseDownloadError — other network / IO failure.
     """
-    import os as _os
-
     effective_url = resolve_url(url)
     if allow_http is None:
-        allow_http = _os.environ.get("DRAUGHTS_ALLOW_HTTP") == "1"
+        allow_http = os.environ.get("DRAUGHTS_ALLOW_HTTP") == "1"
     _validate_url_scheme(effective_url, allow_http=allow_http)
 
     dest_dir = dest_dir or get_destination_dir()
     dest_dir.mkdir(parents=True, exist_ok=True)
-    filename = effective_url.rsplit("/", 1)[-1] or "bitbase_4.json.gz"
+    filename = urlsplit(effective_url).path.rsplit("/", 1)[-1] or "bitbase_4.json.gz"
+    if filename in {".", ".."} or "\\" in filename or ":" in filename:
+        raise BitbaseDownloadError("Invalid bitbase filename")
     final_path = dest_dir / filename
-    tmp_path = dest_dir / (filename + ".download")
+    opener = urllib.request.build_opener(_DownloadRedirects(allow_http))
 
     if expected_sha256 is None:
         sha_url = resolve_sha256_url(sha256_url)
-        if allow_http or sha_url.startswith("https://"):
-            expected_sha256 = _fetch_expected_sha256(sha_url, timeout=timeout)
+        _validate_url_scheme(sha_url, allow_http=allow_http)
+        expected_sha256 = _fetch_expected_sha256(opener, sha_url, timeout)
+    elif not re.fullmatch(r"[a-fA-F0-9]{64}", expected_sha256):
+        raise BitbaseIntegrityUnavailableError("Expected SHA256 must contain 64 hexadecimal digits")
+    else:
+        expected_sha256 = expected_sha256.lower()
 
     if expected_sha256 is None and not allow_unverified:
         raise BitbaseIntegrityUnavailableError(
@@ -212,50 +229,36 @@ def download_bitbase(
     bytes_done = 0
 
     try:
-        with urllib.request.urlopen(effective_url, timeout=timeout) as resp:  # noqa: S310
-            length_hdr = resp.headers.get("Content-Length")
-            total = int(length_hdr) if length_hdr and length_hdr.isdigit() else 0
-            if total and total > max_bytes:
-                raise BitbaseSizeExceededError(f"Advertised size {total} bytes exceeds max_bytes={max_bytes}")
-
-            with tmp_path.open("wb") as out:
+        with NamedTemporaryFile(dir=dest_dir, suffix=".download", delete_on_close=False) as out:
+            with opener.open(effective_url, timeout=timeout) as resp:
+                length_hdr = resp.headers.get("Content-Length")
+                total = int(length_hdr) if length_hdr and length_hdr.isdigit() else 0
+                if total > max_bytes:
+                    raise BitbaseSizeExceededError(f"Advertised size {total} bytes exceeds max_bytes={max_bytes}")
                 while True:
-                    if cancel_flag is not None and cancel_flag and cancel_flag[0]:
+                    if cancel_flag and cancel_flag[0]:
                         raise BitbaseDownloadCancelledError("user cancelled")
                     chunk = resp.read(_CHUNK_SIZE)
                     if not chunk:
                         break
-                    out.write(chunk)
-                    sha.update(chunk)
                     bytes_done += len(chunk)
                     if bytes_done > max_bytes:
-                        raise BitbaseSizeExceededError(
-                            f"Payload exceeded max_bytes={max_bytes} after {bytes_done} bytes"
-                        )
+                        raise BitbaseSizeExceededError(f"Payload exceeded max_bytes={max_bytes}")
+                    out.write(chunk)
+                    sha.update(chunk)
                     if on_progress is not None:
                         on_progress(bytes_done, total)
-    except BitbaseDownloadCancelledError:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    except BitbaseSizeExceededError:
-        tmp_path.unlink(missing_ok=True)
-        raise
+
+            actual = sha.hexdigest()
+            if expected_sha256 is None:
+                logger.warning("Accepting unverified bitbase with SHA256 %s", actual)
+            elif actual != expected_sha256:
+                raise BitbaseChecksumMismatchError(f"SHA256 mismatch: expected {expected_sha256}, got {actual}")
+            out.close()
+            Path(out.name).replace(final_path)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        tmp_path.unlink(missing_ok=True)
         raise BitbaseDownloadError(f"Download failed: {exc}") from exc
 
-    actual = sha.hexdigest()
-    if expected_sha256 and actual != expected_sha256:
-        tmp_path.unlink(missing_ok=True)
-        raise BitbaseChecksumMismatchError(f"SHA256 mismatch: expected {expected_sha256}, got {actual}")
-    if expected_sha256 is None:
-        logger.warning(
-            "No expected SHA256 available — accepting file unverified "
-            "(allow_unverified=True). SHA256 of received file: %s",
-            actual,
-        )
-
-    tmp_path.replace(final_path)  # atomic on POSIX + modern Windows
     return DownloadResult(path=final_path, size_bytes=bytes_done, sha256=actual)
 
 
@@ -287,6 +290,7 @@ def _cli() -> int:
     parser.add_argument(
         "--allow-http",
         action="store_true",
+        default=None,
         help="Allow http:// URLs (default: https:// only)",
     )
     args = parser.parse_args()
