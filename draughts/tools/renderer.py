@@ -61,6 +61,7 @@ def render_board(
 
     # Draw coordinates
     if coordinates:
+        font: ImageFont.FreeTypeFont | ImageFont.ImageFont
         try:
             font = ImageFont.truetype("arial.ttf", max(cell // 4, 10))
         except OSError:

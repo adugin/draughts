@@ -58,10 +58,22 @@ def test_progress_dialog_completes_quick_task(qt_app):
         qt_app.processEvents()
 
     assert received == [{"value": 42}]
-    assert dlg.result == {"value": 42}
+    assert dlg.generation_result == {"value": 42}
+    assert dlg.result() == dlg.DialogCode.Rejected
     assert dlg._progress.value() == 3
     assert dlg._btn_close.isEnabled()
     assert not dlg._btn_cancel.isEnabled()
+
+    dlg.start()
+    pending_result = dlg.generation_result
+    deadline = QDeadlineTimer(3000)
+    while dlg._thread is not None and not deadline.hasExpired():
+        qt_app.processEvents()
+    assert pending_result is None
+    assert received == [{"value": 42}, {"value": 42}]
+    dlg.accept()
+    assert dlg.result() == dlg.DialogCode.Accepted
+    assert dlg.generation_result == {"value": 42}
 
 
 def test_progress_dialog_error_path(qt_app):

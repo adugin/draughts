@@ -114,9 +114,9 @@ class GeneratorProgressDialog(QDialog):
     """Non-modal progress window for D36 generators.
 
     ``fn`` is the generator to run. ``title`` appears in the window
-    title. ``on_done`` (optional) receives the result dict on success.
-    Emits ``completed(result_dict)`` on success for Qt-signal-style
-    wiring.
+    title. On success the dialog stores the output in ``generation_result``
+    and emits ``completed(result_dict)``. The inherited ``result()`` reports
+    the Qt dialog code.
     """
 
     completed = pyqtSignal(object)  # result dict
@@ -180,6 +180,7 @@ class GeneratorProgressDialog(QDialog):
         # Reset any stale cancel-pending flag so a re-started run
         # doesn't self-close immediately on its first finish.
         self._close_pending = False
+        self._result = None
         self._status.setText("Работа...")
         self._btn_cancel.setEnabled(True)
         self._btn_close.setEnabled(False)
@@ -196,7 +197,7 @@ class GeneratorProgressDialog(QDialog):
         self._log.append(line)
 
     @property
-    def result(self) -> dict[str, Any] | None:
+    def generation_result(self) -> dict[str, Any] | None:
         return self._result
 
     # ------------------------------------------------------------------
@@ -580,7 +581,7 @@ class MinePuzzlesDialog(QDialog):
         added = result.get("added", 0)
         self.mined.emit(path)
         QMessageBox.information(
-            self.parent(),
+            self.parentWidget(),
             "Задачи добыты",
             f"Добавлено новых: {added}\n"
             f"Всего в базе пользователя: {total}\n"

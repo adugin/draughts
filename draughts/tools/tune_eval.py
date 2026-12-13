@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from importlib import import_module
 from pathlib import Path
 
 import numpy as np
@@ -222,7 +223,8 @@ def extract_features(grid: np.ndarray) -> np.ndarray:
 
 def sigmoid(x: float | np.ndarray) -> float | np.ndarray:
     """Numerically stable sigmoid."""
-    return 1.0 / (1.0 + np.exp(-np.clip(x, -50, 50)))
+    prediction: float | np.ndarray = 1.0 / (1.0 + np.exp(-np.clip(x, -50, 50)))
+    return prediction
 
 
 def mse_loss(
@@ -288,7 +290,8 @@ def tune(
         Dict with optimized weights and metadata.
     """
     try:
-        from scipy.optimize import minimize
+        # SciPy is optional and needed only when running the optimizer.
+        minimize = import_module("scipy.optimize").minimize
     except ImportError as e:
         msg = "scipy is required for eval tuning. Install it with: pip install scipy"
         raise ImportError(msg) from e
