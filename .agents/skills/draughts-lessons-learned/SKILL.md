@@ -5,15 +5,16 @@ description: Используй при разборе регрессий DRAUGHT
 
 # Lessons Learned — Anti-patterns and Hard-Won Knowledge
 
-**When to use:** Read before starting any significant work on this
-project. These are mistakes we made and want to never repeat.
+**When to use:** Consult the relevant sections for regression analysis.
+Historical measurements describe earlier builds. Check current behavior
+against code and tests, and use AGENTS.md for the measurement protocol.
 
 ## Measurement discipline
 
 ### "40 games is not enough"
 We ran 40-game head-to-head tests and got +53 Elo in one batch,
 -53 in the next. Combined 80 games: exactly 50/50. Lesson:
-- **60 games minimum** for rough signal (±100 Elo detectable)
+- Use the initial sample and extension criteria from AGENTS.md.
 - For SPRT with elo0=0 and elo1=10, verify the harness before relying
   on the verdict. The legacy script loaded a missing single-file OLD
   engine. Estimating variance from a single decisive game could also
@@ -26,10 +27,9 @@ We ran 40-game head-to-head tests and got +53 Elo in one batch,
 ### "Speed does not equal strength"
 History heuristic + smart tiebreak + contempt tuning gave **2.6x
 speedup** but **0 Elo gain** in 100-game head-to-head at fixed depth.
-Faster search only helps with TIME-based budgets, not DEPTH-based.
-- When testing at fixed depth: speed improvement = zero Elo
-- When testing at fixed time: speed improvement = more depth = Elo gain
-- Always specify which mode you're testing
+Report fixed-depth and fixed-time measurements separately. Check actual
+depths, timeouts and game termination reasons. Either mode requires a
+match to measure playing strength. A faster search alone proves no Elo gain.
 
 ### "Never commit an improvement without numbers"
 Added to AGENTS.md as a binding rule. The commit message MUST contain
@@ -67,8 +67,8 @@ tied at alpha, `random.choice` picked blunders. **29% blunder rate
 was considered normal for MONTHS.**
 - **Rule:** ALL search functions must use the SAME convention.
   We chose fail-soft throughout.
-- **Detection:** if you see `return alpha` or `return beta` in any
-  search function, that's fail-hard. Flag it.
+- **Detection:** trace the window and the actual cutoff value. Compare
+  with a full-window probe before blaming an apparent bound.
 
 ### "Module-level mutable state = race condition"
 `_tt`, `_killers`, `_history` as module globals meant two AIEngine
@@ -105,12 +105,14 @@ them started passing. xfails are NOT "broken tests we ignore" — they
 are a quantitative measure of engine improvement. Never delete them;
 promote them to passing when the engine grows strong enough.
 
-## Time management
+## QA and regression checks
 
-### "Parallel agents save wall-clock, not tokens"
-3 agents running in parallel take the same total tokens as 3
-sequential agents. But wall-clock drops from 30+30+30=90 min to
-~35 min (longest agent). Worth it for the human waiting.
+### Check both directions of state transitions
+Preserve the starting player through load, save, export, replay and
+analysis. Include a black-first position and undo. For long calls follow
+the cancellation signal and deadline into the actual loop and check
+for results arriving after close. See `tests/test_audit7_regressions.py`
+and `tests/test_game_analyzer_cancel.py`.
 
 ### "The QA agent pays for itself — but only with user-level testing"
 The QA audit found 12 bugs including 3 CRITICAL in one 2-hour
@@ -147,15 +149,16 @@ the error. The user's game was never persisted — data loss on close.
 - **Detection:** test the save path with the DEFAULT settings, not just
   edge cases. The default difficulty (4) was outside the old range.
 
-### "Drawn endgame detection must match actual draughts rules"
-`_is_drawn_endgame` checked `bk >= 1 and wk >= 1` (any kings = draw).
-But in Russian draughts, only 1K vs 1K is a theoretical draw. 2K vs 1K
-and 3K vs 1K are wins. The engine treated winning endgames as draws.
-- **Rule:** verify endgame detection against actual rules, not intuition.
-- **Detection:** test with concrete positions (2K vs 1K, 3K vs 1K).
+### Endgame adjudication and position evaluation
+Earlier profiles gave conflicting blanket verdicts for 2K vs 1K.
+`Board.check_game_over` keeps playing with that material alone. Test
+the position and side to move. White kings a1, c1 against a black king
+b2 allow White to win immediately with a1:c3. Check the counters
+separately in `tests/test_fmjd_draw_rules.py` and distinguish missing
+bitbase records from draws.
 
 ### "Never compare notations in different formats"
-Game analyzer compared PDN numeric notation ("22-17") with algebraic
+Game analyzer compared PDN numeric notation ("22-18") with algebraic
 ("c3-d4"). They never match. The fallback `delta_cp < 5.0` made every
 move "best". Use position comparison instead of notation comparison
 when the two sides might use different notation systems.
@@ -170,8 +173,9 @@ piece as a source candidate). When captures outnumbered real sources
 (3 captures vs 2 pieces moved) the heuristic flipped, storing the
 wrong move and misaligning the variation tree. Ply 17 looked like
 ply 18 — the king "blundered" because the wrong side was to move.
-- **Rule:** mover colour comes from the *destination* piece, not the
-  set of vanished pieces. The destination square is always unambiguous.
+- **Rule:** consider the destination piece when identifying the mover.
+  Check captures returning to the source square and ambiguous paths
+  separately. Two board snapshots may lose intermediate landings.
 - **Detection:** round-trip test every multi-jump capture through
   write-then-read-then-replay, comparing full capture paths (not just
   source/dest).
@@ -190,18 +194,15 @@ played as win" incidents.
   budget allows, including ones where one side has zero pieces.
 - **Detection:** for each (color, remaining_kind) pair, emit the
   single-side-only split and verify it appears in the output keyspace.
-- Fixed via `_enumerate_lopsided_same_side` + regression tests in
-  `test_bitbase_enumeration.py`. 4-piece bitbase has the same bug —
-  regenerate before shipping.
+- Before relying on a generated base check its provenance, metadata
+  and the cases in `test_bitbase_enumeration.py`.
 
 ### "Bitbase tie-break must prefer material-preserving wins"
 `_bitbase_best_move` iterated candidates and kept the first WIN. Two
-winning king moves: sacrifice a king for faster mate vs. preserve
-material for slower mate — the engine chose arbitrarily. In 2K vs 1K
-this produced the visible "king walks into a pawn" blunder even
-though the position is theoretically winning.
-- **Rule:** among moves with identical bitbase-score, break ties by
-  static eval (preserve material, shorten the conversion path).
+winning king moves with different material consequences could receive
+the same WLD score. Check the tie-break independently of WLD.
+- **Rule:** check the static evaluation among equal WLD outcomes.
+  WLD alone gives no distance to conversion.
 - Fixed via tuple compare `(score, eval)` + regression guards in
   `test_bitbase_tiebreak.py`.
 

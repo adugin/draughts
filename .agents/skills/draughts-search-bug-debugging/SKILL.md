@@ -8,93 +8,58 @@ description: Отладка ошибочных ходов в шашках, alpha
 **When to use:** AI makes obviously wrong moves, eval seems incorrect,
 search returns unexpected scores, blunder rate is too high.
 
-## The technique (proven on the quiescence fail-hard bug)
+## Reproduce a search decision
 
-### Step 1: Isolate a specific bad position
-Find a concrete position where the AI makes a provably wrong move.
-Use heartbeat logs (`--heartbeat`) to find eval swings > 10.
+1. Record the position, side to move, prior repetitions and full move
+   path. Replay saved games before blaming search. Check whether the move
+   came from the book, bitbase, difficulty logic or actual search.
+2. Record seed, actual depth, deadline and cancellation. For self-play
+   set all limits from AGENTS.md. For example, from the repository root
+   with the project environment active and a local reports directory:
 
 ```bash
-python dev.py play-game --games 10 --difficulty 2 --depth 5 \
-  --heartbeat .planning/reports/hb_debug.log -v
+python dev.py play-game --games 1 --depth 5 --max-ply 200 --move-timeout 5 --game-timeout 120 --quiet-limit 40 --heartbeat .planning/reports/hb_debug.log -v
 ```
 
-Grep for big swings, extract the position at that ply.
-
-### Step 2: Reproduce deterministically
-```python
-game = HeadlessGame(auto_ai=False)
-# ... replay to the suspect position ...
-# Then ask the AI:
-move = _search_best_move(board, color, depth=5)
-```
-Seed `random.seed(0)` and `ai._default_ctx.clear()` for determinism.
-
-### Step 3: Compare direct _alphabeta vs _search_best_move
-This is the KEY diagnostic. If they disagree, the bug is in the
-iterative deepening / move selection logic:
+3. Isolate search. This example starts at the initial position with no
+   history or deadline. Substitute the real position, side and hashes of
+   positions already seen twice for a repetition-sensitive case.
 
 ```python
-# Direct call on each root move:
-for kind, path in moves:
-    child = _apply_move(board, kind, path)
-    ai._default_ctx.clear()
-    score = _alphabeta(child, depth-1, -inf, +inf, False, opp, color,
-                       ctx=SearchContext())
-    print(f"{notation}: {score}")
+from math import inf
 
-# Compare with _search_best_move result:
-ai._default_ctx.clear()
-move = _search_best_move(board, color, depth)
-print(f"search picks: {move} score={ai._last_search_score}")
-```
+from draughts.config import Color
+from draughts.game.ai.moves import _apply_move, _generate_all_moves
+from draughts.game.ai.search import _alphabeta, _search_best_move
+from draughts.game.ai.state import SearchContext
+from draughts.game.board import Board
 
-### Step 4: Sweep alpha to find clamping
-If scores seem wrong, test whether they're being clamped to alpha:
-
-```python
-for alpha in [-30, -10, -5, 0, 0.29, 1, 5, 10]:
-    ai._default_ctx.clear()
-    r = _alphabeta(child, depth, alpha, float('inf'), False, color, color,
-                   ctx=SearchContext())
-    print(f"alpha={alpha:+.2f} -> {r:+.4f}")
-```
-
-If the result equals alpha for all values → **fail-hard bug**.
-The function returns the bound instead of the actual score.
-
-### Step 5: Trace iterative deepening depth by depth
-```python
-for depth in range(1, 6):
-    for kind, path in moves:
-        child = _apply_move(board, kind, path)
-        score = _alphabeta(child, depth-1, alpha, beta, False, opp, color)
-        print(f"d={depth} {notation}: {score}")
-```
-
-Check: does a move that's clearly bad at depth 2 suddenly look
-"good" at depth 3+? That's TT pollution or alpha-bound leakage.
-
-### Step 6: Check TT interaction
-Clear TT between depth iterations to isolate TT effects:
-```python
+board, color, depth = Board(), Color.WHITE, 3
+history = frozenset()
 ctx = SearchContext()
-ctx.tt.clear()  # between each depth
+move = _search_best_move(board, color, max_depth=depth, ctx=ctx,
+                         game_position_hashes=history)
+print(move, ctx.last_score)
+for kind, path in _generate_all_moves(board, color):
+    child = _apply_move(board, kind, path)
+    score = _alphabeta(child, depth - 1, -inf, inf, False,
+                       color.opponent, color, SearchContext(), path_hashes=history)
+    sep = ":" if kind == "capture" else "-"
+    print(sep.join(Board.pos_to_notation(x, y) for x, y in path), score)
 ```
 
-If clearing TT fixes the score → TT is caching a wrong value
-(wrong flag, wrong depth, cross-root-color pollution).
-
-## Red flags to watch for
-
-| Symptom | Likely cause |
-|---|---|
-| All root moves return the SAME score | Fail-hard quiescence clamping to alpha |
-| Score equals alpha exactly | Alpha-bound returned instead of true value |
-| Score correct at depth N, wrong at N+1 | TT pollution from depth N stored with wrong flag |
-| Different results with clean vs dirty TT | TT cross-contamination between depth iterations |
-| Move is legal but obviously bad | Search saw a different position (board copy bug?) |
-| Blunder rate high but no crashes | Silent semantic bug — worst kind |
+4. Compare the chosen move and full-window scores at each completed
+   depth. Root siblings searched with a raised alpha may return bounds.
+   Check the first divergence, including move ordering, reductions,
+   path hashes and the sign of evaluation. A change with depth or an
+   exact match to alpha alone does not prove a bug.
+5. Vary one factor at a time. Sweep alpha for one child with a fresh
+   context per probe. Trace cutoffs in both alphabeta and quiescence.
+   Compare fresh and reused TT entries, logging key, depth, flag, window
+   and root color. Clearing the module default context does not reset
+   the separate contexts owned by AIEngine instances.
+6. Turn the smallest confirmed failure into a regression test. Follow
+   AGENTS.md before any changes to the AI package.
 
 ## Previous bugs found with this technique
 

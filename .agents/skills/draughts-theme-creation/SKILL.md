@@ -29,8 +29,8 @@ board_style = "dark_wood"
 Start with 4 anchor colors, derive the rest:
 1. **bg** — main background
 2. **fg** — main text (MUST contrast bg at ≥ 4.5:1)
-3. **accent** — interactive elements highlight
-4. **muted** — secondary text (≥ 3:1 contrast with bg)
+3. **fg_accent** — accent text on bg (≥ 4.5:1)
+4. **fg_muted** — secondary text, check on its actual background
 
 Derive from anchors:
 - `input_bg` — slightly lighter/darker than bg
@@ -40,9 +40,12 @@ Derive from anchors:
 
 ### Step 4: Verify contrast
 ```bash
-python -m pytest tests/test_themes_system.py -k contrast -v
+python -m pytest tests/test_themes_system.py tests/test_themes.py -q
 ```
-The test computes luminance ratios for all critical pairs.
+Check the raw TOML for missing keys before calling load_theme(), which
+fills in defaults. TestContrastRatios checks selected pairs across the
+catalog. Measure changed text and state colors on their actual backgrounds
+with contrast_ratio() from draughts/ui/theme_engine.py.
 
 ### Step 5: Test visually
 ```bash
@@ -55,13 +58,13 @@ python main.py
 
 ### "Blue artifact" on dropdowns
 **Cause:** Qt system selection color leaks through.
-**Fix:** In QSS, MUST have ALL of:
+Check the popup selection rules and preserve visible keyboard focus.
 ```css
-QComboBox QAbstractItemView { selection-background-color: ...; outline: 0; }
+QComboBox QAbstractItemView { selection-background-color: ...; }
 QComboBox QAbstractItemView::item:selected { background: ...; }
 QComboBox QAbstractItemView::item:hover { background: ...; }
 ```
-Missing ANY ONE of these → blue shows.
+Test both keyboard and mouse interaction on the target platform.
 
 ### "3D button" on combobox arrow
 **Cause:** `QComboBox::drop-down` not styled.
@@ -91,17 +94,15 @@ luminance, not visual perception) as the ground truth.
 
 ## Rules for inline colors
 
-**ZERO inline hex colors in `draughts/ui/` files.**
-
-Verify:
+Keep shared colors in TOML. Inspect matches in context, including QSS
+strings, theme fallbacks and comments. A text search alone cannot tell
+whether the palette reaches the widget.
 ```bash
-grep -rn "#[0-9a-fA-F]\{6\}" draughts/ui/ --include="*.py" \
-  | grep -v theme_engine | grep -v __pycache__ | grep -v "# "
+rg -n '#[0-9a-fA-F]{6}|setStyleSheet' draughts/ui -g '*.py'
 ```
-Should return 0 hits.
 
 If a widget needs a one-off color (e.g., puzzle correct/wrong flash):
-1. Add it to `[colors]` in all theme TOML files
+1. Add it to `[colors]` in all theme TOML files and the fallback palette
 2. Access via `get_theme_colors(theme)["my_new_color"]`
 3. Never hardcode `"#2ecc71"` — use the theme key
 
@@ -129,4 +130,4 @@ To add a new icon:
 2. **AnalysisPane hardcoded "dark_wood"** — same fix
 3. **7 UI files had inline hex colors** — all moved to TOML themes
 4. **CSS triangle arrow didn't render** — replaced with SVG
-5. **Blue focus rect on dropdown** — `outline: 0` + `:selected` style
+5. **Dropdown focus** — verify selection and keyboard focus separately
