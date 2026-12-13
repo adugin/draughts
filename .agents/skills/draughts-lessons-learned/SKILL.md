@@ -114,6 +114,18 @@ the cancellation signal and deadline into the actual loop and check
 for results arriving after close. See `tests/test_audit7_regressions.py`
 and `tests/test_game_analyzer_cancel.py`.
 
+### Replay and asynchronous state
+- Exercise both PDN entry points with a black-first setup and a finished
+  game. Cancel the editor and deliver an old engine result after replacement.
+  A computer turn in a replay does not imply a pending search.
+- Jump backward, then play a different move and compare the board, replay,
+  repetition counts, autosave and exported line. Check the closed capture
+  c5:e7:g5:e3:c5 from B:W10,11,18,19:B14 through clicks and both formats.
+- For analysis, queue a valid result before Stop, restart, then deliver the
+  old result. Check the active job, controls and signal count. Open F3 with
+  a populated book to exercise runtime notation formatting.
+  See `tests/test_game_recovery.py` and `tests/test_analysis_pane_lifecycle.py`.
+
 ### "The QA agent pays for itself — but only with user-level testing"
 The QA audit found 12 bugs including 3 CRITICAL in one 2-hour
 run. BUT the user then found 6 MORE bugs that QA missed — all in
