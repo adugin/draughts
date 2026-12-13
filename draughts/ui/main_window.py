@@ -553,6 +553,8 @@ class MainWindow(QMainWindow):
     def _on_pane_visibility_changed(self, visible: bool) -> None:
         """Keep the menu checkbox synced with the dock widget's actual visibility."""
         self._act_toggle_pane.setChecked(visible)
+        if not visible:
+            self._analysis_pane.stop_analysis()
         if not visible and hasattr(self, "_pane_saved_size"):
             self.setFixedSize(self._pane_saved_size)
 
@@ -973,4 +975,5 @@ class MainWindow(QMainWindow):
     # --- Close event ---
 
     def closeEvent(self, event):
+        self._analysis_pane.stop_analysis()
         event.accept()

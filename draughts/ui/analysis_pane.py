@@ -10,7 +10,7 @@ import logging
 import time
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QObject, Qt, QThread, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, QThreadPool, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QDockWidget,
@@ -24,12 +24,18 @@ from PyQt6.QtWidgets import (
 
 if TYPE_CHECKING:
     from draughts.config import Color
+    from draughts.game.ai import AIMove
     from draughts.game.analysis import Analysis
-    from draughts.game.board import Board
 
+from draughts.game.board import Board
 from draughts.ui.theme_engine import get_theme_colors as _get_theme_colors
 
 logger = logging.getLogger("draughts.analysis_pane")
+
+
+def _format_move(move: AIMove) -> str:
+    separator = ":" if move.kind == "capture" else "-"
+    return separator.join(Board.pos_to_notation(*square) for square in move.path)
 
 
 # ---------------------------------------------------------------------------
@@ -82,17 +88,17 @@ class AnalysisWorker(QObject):
                 self.finished.emit(None)
                 return
 
+            t0 = time.perf_counter()
             moves = _generate_all_moves(self._board, self._color)
             effective_depth = adaptive_depth(6, self._board)
             static = evaluate_position(self._board.grid, self._color)
 
-            t0 = time.perf_counter()
-            # Budget the search. time_ms was previously accepted but never
-            # used, so an endgame search (adaptive depth 7) ran unbounded
-            # and "Стоп" froze the GUI on the blocking wait (audit #7 BUG-2).
+            # Search and PV share a single wall-clock budget.
             deadline = t0 + self._time_ms / 1000.0
+            if self._cancelled:
+                self.finished.emit(None)
+                return
             best = _search_best_move(self._board, self._color, effective_depth, deadline=deadline, ctx=self._ctx)
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
             search_score = self._ctx.last_score if best is not None else static
 
             result = Analysis(
@@ -102,14 +108,10 @@ class AnalysisWorker(QObject):
                 depth=effective_depth,
                 legal_move_count=len(moves),
             )
-            # Attach elapsed time so the pane can display it
-            result._elapsed_ms = elapsed_ms  # type: ignore[attr-defined]
-
             # Compute principal variation (M9.c) — fresh HeadlessGame with
             # a copy of the current board avoids mutating self._board.
-            # PV gets its own time_ms budget; on cancel it is skipped.
             pv: list = []
-            if best is not None and not self._cancelled:
+            if best is not None and not self._cancelled and time.perf_counter() < deadline:
                 try:
                     hg = HeadlessGame(position=self._board.to_position_string(), auto_ai=False)
                     hg._turn = self._color
@@ -117,15 +119,16 @@ class AnalysisWorker(QObject):
                         hg,
                         depth=effective_depth,
                         pv_length=5,
-                        deadline=time.perf_counter() + self._time_ms / 1000.0,
+                        deadline=deadline,
                     )
                 except Exception:
                     logger.exception("compute_pv failed in AnalysisWorker")
+            result._elapsed_ms = (time.perf_counter() - t0) * 1000.0  # type: ignore[attr-defined]
             result._pv = pv  # type: ignore[attr-defined]
         except Exception:
             logger.exception("AnalysisWorker crashed")
             result = None
-        self.finished.emit(result)
+        self.finished.emit(None if self._cancelled else result)
 
 
 # ---------------------------------------------------------------------------
@@ -157,11 +160,11 @@ class AnalysisPane(QDockWidget):
             | QDockWidget.DockWidgetFeature.DockWidgetClosable
         )
 
-        self._thread: QThread | None = None
+        # Keep cancelled senders alive until the queued finish slot can release them.
+        self._jobs: set[AnalysisWorker] = set()
         self._worker: AnalysisWorker | None = None
         self._current_board = None
         self._current_color = None
-        self._is_running = False
 
         self._build_ui()
 
@@ -277,12 +280,12 @@ class AnalysisPane(QDockWidget):
         # --- Buttons ---
         btn_row = QHBoxLayout()
         self._btn_run = QPushButton("Анализ")
-        self._btn_run.clicked.connect(self._on_run_clicked)
+        self._btn_run.clicked.connect(self._start_analysis)
         btn_row.addWidget(self._btn_run)
 
         self._btn_stop = QPushButton("Стоп")
         self._btn_stop.setEnabled(False)
-        self._btn_stop.clicked.connect(self._on_stop_clicked)
+        self._btn_stop.clicked.connect(self.stop_analysis)
         btn_row.addWidget(self._btn_stop)
         outer.addLayout(btn_row)
 
@@ -333,9 +336,16 @@ class AnalysisPane(QDockWidget):
 
     def set_position(self, board: Board, color: Color) -> None:
         """Update the position that will be analyzed on the next run."""
-        self._current_board = board
+        self.stop_analysis()
+        self._current_board = board.copy()
         self._current_color = color
+        self._reset_results("—")
+        self._status_lbl.setText("Нажмите «Анализ» для запуска")
         self._refresh_book_row(board, color)
+
+    def _reset_results(self, placeholder: str) -> None:
+        for label in (self._score_val, self._bm_val, self._pv_val, self._depth_val, self._time_val, self._lm_val):
+            label.setText(placeholder)
 
     def _refresh_book_row(self, board: Board, color: Color) -> None:
         """Query the opening book and populate the 'Дебют' row (M9.b).
@@ -363,12 +373,7 @@ class AnalysisPane(QDockWidget):
 
         def fmt(mv_weight: tuple) -> str:
             mv, w = mv_weight
-            sep = ":" if mv.kind == "capture" else "-"
-            if mv.kind == "capture":
-                n = sep.join(Board.pos_to_notation(x, y) for x, y in mv.path)
-            else:
-                n = f"{Board.pos_to_notation(*mv.path[0])}{sep}{Board.pos_to_notation(*mv.path[-1])}"
-            return f"{n} ({w})"
+            return f"{_format_move(mv)} ({w})"
 
         top = ", ".join(fmt(m) for m in moves[:5])
         extra = "" if len(moves) <= 5 else f" (+{len(moves) - 5})"
@@ -377,39 +382,41 @@ class AnalysisPane(QDockWidget):
 
     def request_analysis(self, board: Board | None = None, color: Color | None = None) -> None:
         """Start analysis, optionally updating position first."""
-        if board is not None:
-            self._current_board = board
-        if color is not None:
-            self._current_color = color
+        if board is not None or color is not None:
+            board = board if board is not None else self._current_board
+            color = color if color is not None else self._current_color
+            if board is not None and color is not None:
+                self.set_position(board, color)
         self._start_analysis()
 
     def stop_analysis(self) -> None:
-        """Stop any running analysis thread."""
-        self._stop_thread()
+        """Invalidate a job before cancelling it. A result may already be queued."""
+        if self._worker is None:
+            return
+        worker = self._worker
+        self._set_worker(None)
+        worker.cancel()
+        self._reset_results("—")
+        self._status_lbl.setText("Остановлено")
+
+    def _set_worker(self, worker: AnalysisWorker | None) -> None:
+        self._worker = worker
+        self._btn_run.setEnabled(worker is None)
+        self._btn_stop.setEnabled(worker is not None)
 
     @property
     def is_running(self) -> bool:
-        return self._is_running
+        return self._worker is not None
 
-    # ------------------------------------------------------------------
-    # Slots
-    # ------------------------------------------------------------------
-
-    def _on_run_clicked(self) -> None:
-        self._start_analysis()
-
-    def _on_stop_clicked(self) -> None:
-        self._stop_thread()
-        self._status_lbl.setText("Остановлено")
-        self._btn_run.setEnabled(True)
-        self._btn_stop.setEnabled(False)
-
+    @pyqtSlot(object)
     def _on_analysis_finished(self, result: Analysis | None) -> None:
-        self._is_running = False
-        self._cleanup_thread()
-
-        self._btn_run.setEnabled(True)
-        self._btn_stop.setEnabled(False)
+        worker = self.sender()
+        if not isinstance(worker, AnalysisWorker):
+            return
+        self._jobs.discard(worker)
+        if worker is not self._worker:
+            return
+        self._set_worker(None)
 
         if result is None:
             self._status_lbl.setText("Ошибка анализа")
@@ -424,14 +431,7 @@ class AnalysisPane(QDockWidget):
             score_text = f"{sign}{score:.0f}"
         self._score_val.setText(score_text)
 
-        if result.best_move is not None:
-            from draughts.game.board import Board
-
-            sep = ":" if result.best_move.kind == "capture" else "-"
-            move_str = sep.join(Board.pos_to_notation(x, y) for x, y in result.best_move.path)
-            self._bm_val.setText(move_str)
-        else:
-            self._bm_val.setText("нет ходов")
+        self._bm_val.setText(_format_move(result.best_move) if result.best_move is not None else "нет ходов")
 
         self._depth_val.setText(str(result.depth))
         self._lm_val.setText(str(result.legal_move_count))
@@ -444,18 +444,7 @@ class AnalysisPane(QDockWidget):
 
         # Principal variation (M9.c)
         pv = getattr(result, "_pv", None) or []
-        if pv:
-            from draughts.game.board import Board
-
-            def _fmt(mv) -> str:
-                sep = ":" if mv.kind == "capture" else "-"
-                if mv.kind == "capture":
-                    return sep.join(Board.pos_to_notation(x, y) for x, y in mv.path)
-                return f"{Board.pos_to_notation(*mv.path[0])}{sep}{Board.pos_to_notation(*mv.path[-1])}"
-
-            self._pv_val.setText(" ".join(_fmt(m) for m in pv))
-        else:
-            self._pv_val.setText("—")
+        self._pv_val.setText(" ".join(_format_move(m) for m in pv) or "—")
 
         self._status_lbl.setText("Готово")
         self.analysis_done.emit(result)
@@ -468,70 +457,20 @@ class AnalysisPane(QDockWidget):
         if self._current_board is None or self._current_color is None:
             self._status_lbl.setText("Позиция не задана")
             return
-        if self._is_running:
+        if self.is_running:
+            return
+        pool = QThreadPool.globalInstance()
+        if pool is None:
+            self._status_lbl.setText("Анализ недоступен")
             return
 
-        self._stop_thread()
-
-        self._is_running = True
-        self._btn_run.setEnabled(False)
-        self._btn_stop.setEnabled(True)
+        worker = AnalysisWorker(self._current_board.copy(), self._current_color, time_ms=3000)
+        self._jobs.add(worker)
+        self._set_worker(worker)
         self._status_lbl.setText("Анализирую…")
-        # Reset display to indicate stale values
-        self._score_val.setText("…")
-        self._bm_val.setText("…")
-        self._depth_val.setText("…")
-        self._time_val.setText("…")
-
-        self._thread = QThread()
-        self._worker = AnalysisWorker(
-            self._current_board.copy(),
-            self._current_color,
-            time_ms=3000,
-        )
-        self._worker.moveToThread(self._thread)
-        self._thread.started.connect(self._worker.run)
-        self._worker.finished.connect(self._on_analysis_finished)
-        self._thread.start()
-
-    def _stop_thread(self) -> None:
-        if self._thread is None:
-            return
-        if self._worker is not None:
-            # Cooperative cancel first — quit() only ends the event loop,
-            # it cannot interrupt the run() slot mid-search (audit #7 BUG-2).
-            self._worker.cancel()
-        self._thread.quit()
-        if self._thread.wait(500):
-            self._cleanup_thread()
-        else:
-            # The worker is draining after the deadline cancel; its
-            # finished-signal arrives shortly and _on_analysis_finished
-            # runs _cleanup_thread then. Blocking longer would freeze
-            # the GUI.
-            logger.debug("Analysis thread still draining — cleanup deferred to finished signal")
-
-    def _cleanup_thread(self) -> None:
-        if self._thread is not None:
-            self._thread.quit()
-            # Bounded wait: with the cooperative deadline cancel the
-            # worker exits within milliseconds. Never block the GUI
-            # indefinitely; a hung thread is left to the late
-            # finished-signal path instead of being deleted while
-            # running (Qt fatal).
-            if not self._thread.wait(2000):
-                logger.warning("Analysis thread did not stop within 2s — deferring cleanup")
-                return
-        if self._worker is not None:
-            try:
-                self._worker.deleteLater()
-            except RuntimeError:
-                pass
-            self._worker = None
-        if self._thread is not None:
-            try:
-                self._thread.deleteLater()
-            except RuntimeError:
-                pass
-            self._thread = None
-        self._is_running = False
+        self._reset_results("…")
+        # The pool owns the executing thread. Stopping or replacing a
+        # position never waits for it or deletes a running QThread.
+        # Qt queues the signal from the pool to the pane's GUI-thread slot.
+        worker.finished.connect(self._on_analysis_finished)
+        pool.start(worker.run)
