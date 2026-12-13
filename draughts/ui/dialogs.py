@@ -91,8 +91,10 @@ class OptionsDialog(QDialog):
 
         # OK / Cancel
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Ок")
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
+        if (ok := buttons.button(QDialogButtonBox.StandardButton.Ok)) is not None:
+            ok.setText("Ок")
+        if (cancel := buttons.button(QDialogButtonBox.StandardButton.Cancel)) is not None:
+            cancel.setText("Отмена")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         outer.addWidget(buttons)
@@ -384,6 +386,9 @@ class InfoDialog(QDialog):
             except (OSError, UnicodeDecodeError):
                 text = self._load_legacy_help_text()
             doc = self._text_browser.document()
+            if doc is None:
+                self._text_browser.setPlainText(text)
+                return
             # GitHub dialect buys GFM-style tables (used in the rewrite);
             # plain CommonMark would render them as raw text.
             doc.setMarkdown(text, QTextDocument.MarkdownFeature.MarkdownDialectGitHub)
@@ -640,8 +645,10 @@ class ConfirmExitDialog(QDialog):
         layout.addWidget(label)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Yes | QDialogButtonBox.StandardButton.No)
-        buttons.button(QDialogButtonBox.StandardButton.Yes).setText("Да")
-        buttons.button(QDialogButtonBox.StandardButton.No).setText("Нет")
+        if (yes := buttons.button(QDialogButtonBox.StandardButton.Yes)) is not None:
+            yes.setText("Да")
+        if (no := buttons.button(QDialogButtonBox.StandardButton.No)) is not None:
+            no.setText("Нет")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)

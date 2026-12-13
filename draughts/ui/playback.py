@@ -44,6 +44,7 @@ class PlaybackDialog(QDialog):
         self._playing = False
 
         self._build_ui()
+        self._board_widget.set_theme(current_theme)
         self._show_position(0)
 
         # Auto-play timer

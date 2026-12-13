@@ -47,7 +47,9 @@ class BoardWidget(QWidget):
         self._turn_color: Color = Color.WHITE
         self._anim_hidden_cells: set[tuple[int, int]] = set()  # cells hidden during animation
         self._theme: str = "dark_wood"
-        self._textures = TextureCache(theme=self._theme)
+        self._board_style = self._theme
+        self._label_colors: tuple[QColor, QColor] | None = None
+        self._textures = TextureCache(theme=self._board_style)
         self._settings: GameSettings = GameSettings()
         # Board orientation (D22): True = black at bottom (player plays black)
         self._inverted: bool = False
@@ -241,8 +243,7 @@ class BoardWidget(QWidget):
         self._theme = theme
         self._board_style = board_style
         # Invalidate cached label colors so they're recalculated for new theme
-        self._label_color = None
-        self._label_shadow = None
+        self._label_colors = None
         self.update()
 
     def start_hint_pulse(self, positions: list[tuple[int, int]]):
@@ -268,7 +269,7 @@ class BoardWidget(QWidget):
 
     # --- Geometry helpers ---
 
-    def _metrics(self):
+    def _metrics(self) -> tuple[int, float, float, float]:
         """Compute layout metrics based on current widget size.
 
         Returns (margin, cell_size, board_origin_x, board_origin_y).
@@ -335,8 +336,7 @@ class BoardWidget(QWidget):
         cs = max(1, int(cell_size))
 
         # Background color depends on theme
-        _theme = getattr(self, "_theme", "dark_wood")
-        if _theme == "classic_light":
+        if self._board_style == "classic_light":
             painter.fillRect(self.rect(), QColor(0xC8, 0xAA, 0x8C))
         else:
             # Dark wood: exactly match right panel (#3a2a1a) for seamless look
@@ -351,7 +351,7 @@ class BoardWidget(QWidget):
         painter.drawPixmap(frame_rect.toRect(), frame_tex)
 
         # Subtle frame border
-        if _theme == "classic_light":
+        if self._board_style == "classic_light":
             painter.setPen(QPen(QColor(0x6B, 0x4A, 0x36), max(1, cell_size * 0.03)))
         else:
             painter.setPen(QPen(QColor(30, 20, 10), max(1, cell_size * 0.03)))
@@ -498,18 +498,12 @@ class BoardWidget(QWidget):
         fm = QFontMetricsF(font)
 
         # --- Label color (theme-aware, cached on self to avoid hot-path lookups) ---
-        label_color = getattr(self, "_label_color", None)
-        shadow_color = getattr(self, "_label_shadow", None)
-        if label_color is None:
-            board_style = getattr(self, "_board_style", "dark_wood")
-            if board_style == "classic_light":
-                label_color = QColor(100, 75, 50)
-                shadow_color = QColor(255, 255, 255, 60)
+        if self._label_colors is None:
+            if self._board_style == "classic_light":
+                self._label_colors = QColor(100, 75, 50), QColor(255, 255, 255, 60)
             else:
-                label_color = QColor(175, 145, 105)
-                shadow_color = QColor(0, 0, 0, 80)
-            self._label_color = label_color
-            self._label_shadow = shadow_color
+                self._label_colors = QColor(175, 145, 105), QColor(0, 0, 0, 80)
+        label_color, shadow_color = self._label_colors
 
         # --- Geometry ---
         # The margin (bx/by) is the distance from widget edge to board.
@@ -569,7 +563,9 @@ class BoardWidget(QWidget):
 
     # --- Mouse events ---
 
-    def mousePressEvent(self, event: QMouseEvent):
+    def mousePressEvent(self, event: QMouseEvent | None):
+        if event is None:
+            return
         cell = self._cell_from_pos(event.position())
         if cell is None:
             return
@@ -591,9 +587,9 @@ class BoardWidget(QWidget):
             self.clear_piece(x, y)
             self.editor_cell_cleared.emit(x, y)
 
-    def mouseMoveEvent(self, event: QMouseEvent):
+    def mouseMoveEvent(self, event: QMouseEvent | None):
         """Track hover position to show legal-move dots (item 26, part 2)."""
-        if not self._settings.show_legal_moves_hover or self._board is None or self._editor_mode:
+        if event is None or not self._settings.show_legal_moves_hover or self._board is None or self._editor_mode:
             return
         cell = self._cell_from_pos(event.position())
         if cell is None:

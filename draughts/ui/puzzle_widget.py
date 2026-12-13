@@ -53,6 +53,8 @@ def _load_progress() -> dict:
     if _PROGRESS_PATH.exists():
         try:
             data = json.loads(_PROGRESS_PATH.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("Expected puzzle progress to be a JSON object")
             for key, val in defaults.items():
                 data.setdefault(key, val)
             return data
@@ -201,6 +203,7 @@ class PuzzleTrainer(QDialog):
         self._puzzle_index: int = 0  # index in current filtered list
 
         self._build_ui()
+        self._board_widget.set_theme(current_theme)
         self._load_next_puzzle(direction=0)  # load first puzzle
 
         # Lock: board dictates width, layout adds controls
@@ -358,8 +361,10 @@ class PuzzleTrainer(QDialog):
             f"Начать сначала?"
         )
         msg.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-        msg.button(QMessageBox.StandardButton.Yes).setText("Заново")
-        msg.button(QMessageBox.StandardButton.No).setText("Закрыть")
+        if (yes := msg.button(QMessageBox.StandardButton.Yes)) is not None:
+            yes.setText("Заново")
+        if (no := msg.button(QMessageBox.StandardButton.No)) is not None:
+            no.setText("Закрыть")
 
         result = msg.exec()
         if result == QMessageBox.StandardButton.Yes:
@@ -454,23 +459,11 @@ class PuzzleTrainer(QDialog):
         """Handle click during a multi-capture sequence."""
         path_so_far = self._capture_in_progress
         board = self._current_board
+        if board is None or self._current_puzzle is None:
+            return
 
-        # Find captures available from the current end of the path
-        cur_x, cur_y = path_so_far[-1]
-        captures = board.get_captures(cur_x, cur_y)
-
-        # Filter captures that start from the current position
-        # (all get_captures paths start from the original piece position,
-        #  but we need continuations from cur position)
-        # We'll check if clicked square is a valid next step
-        for _cap_path in captures:
-            # cap_path includes the starting square as first element
-            # Since we're mid-capture, we need the full-path approach differently.
-            # We track the partial path ourselves.
-            pass
-
-        # Simpler approach: rebuild from partial path
-        # Find all legal full paths that start with our partial path
+        # The piece stays at the original square until the entire path
+        # is committed. Only a full legal path can extend this prefix.
         full_paths = _get_all_legal_paths(board, self._current_puzzle.turn)
 
         # Filter paths that start with the captured path so far, and whose
@@ -520,6 +513,8 @@ class PuzzleTrainer(QDialog):
     def _attempt_move(self, from_sq: tuple[int, int], to_sq: tuple[int, int]) -> None:
         """Try a simple (non-capture) move from from_sq to to_sq."""
         board = self._current_board
+        if board is None or self._current_puzzle is None:
+            return
         turn = self._current_puzzle.turn
 
         # Check if captures are mandatory
@@ -577,6 +572,8 @@ class PuzzleTrainer(QDialog):
         an exact path match.
         """
         puzzle = self._current_puzzle
+        if puzzle is None or self._current_board is None:
+            return
         best_path = _notation_to_path(puzzle.best_move)
 
         # Exact match — always correct
@@ -631,8 +628,10 @@ class PuzzleTrainer(QDialog):
 
     def _on_correct(self) -> None:
         """User found the best move."""
-        self._solved_this_puzzle = True
         puzzle = self._current_puzzle
+        if puzzle is None:
+            return
+        self._solved_this_puzzle = True
 
         # Update progress
         if puzzle.id not in self._progress["solved"]:

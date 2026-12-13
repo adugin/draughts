@@ -69,6 +69,7 @@ class MainWindow(QMainWindow):
         """Apply the themed stylesheet to the entire window."""
         self._current_theme = theme_name
         _apply_engine_theme(self, theme_name)
+        self.board_widget.set_theme(theme_name)
         # Refresh analysis pane inline styles (UX-001)
         if hasattr(self, "_analysis_pane"):
             self._analysis_pane.refresh_theme(theme_name)
@@ -289,7 +290,6 @@ class MainWindow(QMainWindow):
 
         # Push initial settings to board widget
         self.board_widget.set_settings(c.settings)
-        self.board_widget.set_theme(getattr(c.settings, "board_theme", "dark_wood"))
         self.board_widget.inverted = c.settings.invert_color
 
         # Board clicks → controller
@@ -439,35 +439,26 @@ class MainWindow(QMainWindow):
         from draughts.ui.dialogs import OptionsDialog
 
         dlg = OptionsDialog(self._controller.settings, self)
-        if dlg.exec():
-            old_invert = self._controller.settings.invert_color
-            self._controller.settings = dlg.get_settings()
-            new_invert = self._controller.settings.invert_color
-            self._controller._computer_color = Color.BLACK if not new_invert else Color.WHITE
-            self._controller._player_color = Color.WHITE if not new_invert else Color.BLACK
-            # Propagate updated settings to board widget (coordinates, hover, etc.)
-            self.board_widget.set_settings(self._controller.settings)
-            # Apply theme change to board AND entire window (D18)
-            new_theme = getattr(self._controller.settings, "board_theme", "dark_wood")
-            if new_theme != self._current_theme:
-                self.board_widget.set_theme(new_theme)
-                self._apply_theme(new_theme)
-            # Apply board orientation (D22)
-            self.board_widget.inverted = self._controller.settings.invert_color
-            # Apply tuned eval toggle immediately (BUG-004)
-            from draughts.game.ai.eval import set_use_tuned_eval
+        if not dlg.exec():
+            # Preview updates the window immediately, including the board.
+            if self._current_theme != self._controller.settings.board_theme:
+                self._apply_theme(self._controller.settings.board_theme)
+            return
 
-            set_use_tuned_eval(self._controller.settings.use_tuned_eval)
+        from draughts.config import save_settings
+        from draughts.game.ai.eval import set_use_tuned_eval
 
-            # Persist user preferences to disk
-            from draughts.config import save_settings
-
-            save_settings(self._controller.settings)
-
-            # If player switched sides, start a new game so the
-            # computer moves first when it's now white.
-            if old_invert != new_invert:
-                self._controller.new_game()
+        old_invert = self._controller.settings.invert_color
+        settings = dlg.get_settings()
+        self._controller.settings = settings
+        self.board_widget.set_settings(settings)
+        if settings.board_theme != self._current_theme:
+            self._apply_theme(settings.board_theme)
+        self.board_widget.inverted = settings.invert_color
+        set_use_tuned_eval(settings.use_tuned_eval)
+        save_settings(settings)
+        if old_invert != settings.invert_color:
+            self._controller.new_game()
 
     def _on_copy_fen(self):
         """Copy current board position as FEN to clipboard (D36)."""
