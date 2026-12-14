@@ -1,4 +1,4 @@
-"""Offline checks for the project's Codex profiles. Run with Python 3.12+."""
+"""Offline checks for Codex profiles and sprint planning. Run with Python 3.12+."""
 
 import re
 import tomllib
@@ -31,8 +31,40 @@ class AgentProfiles(unittest.TestCase):
                 for skill in re.findall(r"\$(draughts-[\w-]+)", instructions):
                     source = ROOT / ".agents" / "skills" / skill / "SKILL.md"
                     self.assertIn(f"name: {skill}", source.read_text(encoding="utf-8").splitlines()[:5])
-                for filename in re.findall(r"\b(?:draughts|tests|docs)/[\w./-]+\.(?:py|md)\b", instructions):
+                for filename in re.findall(r"\b(?:draughts|tests|docs)/[\w./-]+\.(?:py|md|toml)\b", instructions):
                     self.assertTrue((ROOT / filename).is_file(), filename)
+
+    def test_product_backlog(self):
+        path = ROOT / "docs" / "PRODUCT_BACKLOG.toml"
+        items = tomllib.loads(path.read_text(encoding="utf-8"))["item"]
+        self.assertIsInstance(items, list)
+        self.assertTrue(items, "Missing sprint history")
+        ids = set()
+        ready = []
+        for item in items:
+            with self.subTest(item=item.get("id")):
+                number = item["id"]
+                self.assertIs(type(number), int)
+                self.assertGreater(number, 0)
+                self.assertNotIn(number, ids, "Duplicate backlog ID")
+                ids.add(number)
+                self.assertIn(item["status"], ("ready", "blocked", "done"))
+                fields = ["title", "goal", "why", "out_of_scope"]
+                if item["status"] == "ready":
+                    ready.append(number)
+                else:
+                    fields.append("note")
+                for field in fields:
+                    self.assertIsInstance(item[field], str, field)
+                    self.assertTrue(item[field].strip(), field)
+                for field in ("requirements", "acceptance"):
+                    values = item[field]
+                    self.assertIsInstance(values, list, field)
+                    self.assertTrue(values, field)
+                    for value in values:
+                        self.assertIsInstance(value, str, field)
+                        self.assertTrue(value.strip(), field)
+        self.assertLessEqual(len(ready), 1, f"Competing sprint tasks: {ready}")
 
 
 if __name__ == "__main__":

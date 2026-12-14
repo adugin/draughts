@@ -74,7 +74,7 @@ python .codex/hooks/quality_full.py
 
 | Агент | Когда привлекать |
 | --- | --- |
-| `product-owner` | Существенная функция, приоритеты, архитектура, оценки конкурентов и план развития |
+| `product-owner` | Следующая фича, требования и бэклог спринтов, существенная функция, приоритеты, архитектура, конкуренты и стратегия |
 | `engine-tuner` | До и после изменений `draughts/game/ai/`, подбор весов, книга, битовые базы, измерения |
 | `rules-oracle` | Правила FMJD, взятия, превращения, ничьи, генерация ходов и нотация. Только консультация |
 | `theme-designer` | Темы TOML, Qt, палитра, доступность и UX |
@@ -84,6 +84,8 @@ python .codex/hooks/quality_full.py
 используй `$draughts-search-bug-debugging`, при правке весов —
 `$draughts-eval-change-checklist`, при реорганизации модулей —
 `$draughts-safe-refactoring`, для тем — `$draughts-theme-creation`.
+Для выбора следующей фичи и автономного спринта используй
+`$draughts-next-sprint`. Product Owner ведёт `docs/PRODUCT_BACKLOG.toml`.
 Для координации используй `$draughts-agent-orchestration`, при аудите
 прошлых ошибок — `$draughts-lessons-learned`.
 
